@@ -60,12 +60,12 @@ OSC payload 固定为 `ESC ] 0 ; title BEL`，标题中的控制字符会先删�
 
 - `scripts/herdr-ghostty-title-bridge/herdr-ghostty-title-bridge.py`：bridge 主程序，仅 Python 标准库。
 - `scripts/herdr-ghostty-title-bridge/test_bridge.py`：单元与 fake-socket MVP 测试。
-- `.config/fish/conf.d/herdr-ghostty-title-bridge.fish`：tab 聚合模式自动启动。
+- `.config/fish/conf.d/herdr-ghostty-title-bridge.fish`：tab 聚合模式自动启动与 `herdr-title-restart` 命令。
 - `install.conf.yaml`：将主程序链接到 `~/.local/bin/herdr-ghostty-title-bridge.py`。
 
 herdr、Codex、Ghostty 原始配置没有修改。`~/.config/fish` 已由 dots 管理，因此无需为该 conf.d 文件增加重复链接。
 
-## 自动启动与正式启动命令
+## 自动启动条件
 
 fish 配置只在以下条件全部满足时启动：
 
@@ -76,22 +76,84 @@ fish 配置只在以下条件全部满足时启动：
 
 配置会记录当前 pane 的 bridge PID；再次 `source` 时用 `kill -0` 检查该 PID。进程仍存活则避免重复启动，进程已经退出则自动重新启动，不再依赖永久 pane marker。
 
-正式用法是在 Ghostty 中启动 herdr，再在 herdr pane 中运行 Codex：
-
-```fish
-herdr
-codex
-```
-
-对已经打开的 herdr pane，需要新开一个 pane/shell，或在该 pane 中执行一次：
-
-```fish
-source ~/.config/fish/conf.d/herdr-ghostty-title-bridge.fish
-```
-
 bridge 断线后按 `0.5s → 1s → 2s ... → 30s` 自动重连。该 timer 仅用于 socket 故障恢复，不查询 agent 状态。
 
 这里有意不提供 LaunchAgent：tab scope 依赖每个 managed pane 动态生成的 `HERDR_SOCKET_PATH`、`HERDR_PANE_ID`、`HERDR_TAB_ID` 与 `$fish_pid`，而用户级 `launchd` 进程没有这些 session 身份，容易订阅错误 tab。fish `conf.d` 才是正确的 per-session 启动入口；此前的 plist 备用方案不再保留。
+
+## 使用与快速重启
+
+`herdr-title-restart` 必须在 herdr managed pane 的交互式 fish 中运行。它只重启当前 pane 的 title bridge，不重启 herdr、Codex 或远程连接。更新 dots 后，已经打开的 pane 先加载一次新版 fish 配置：
+
+```fish
+source ~/.config/fish/conf.d/herdr-ghostty-title-bridge.fish
+herdr-title-restart
+```
+
+新建的 pane 会自动加载配置，以后只需运行：
+
+```fish
+herdr-title-restart
+```
+
+命令成功时会输出新的 bridge PID。若 Codex 正占用前台，先退出到 fish，完成重启后再运行 `codex`。
+
+### Local：Ghostty 中直接运行 herdr
+
+在本机 Ghostty shell 中启动 herdr：
+
+```fish
+herdr
+```
+
+进入 herdr managed pane 后运行 Codex：
+
+```fish
+codex
+```
+
+需要加载新版 bridge 时，在这个 managed pane 中运行 `herdr-title-restart`。不要在启动 herdr 之前的外层 Ghostty shell 中运行该命令，外层 shell 没有 `HERDR_PANE_ID`、`HERDR_TAB_ID` 和对应 socket 身份。
+
+### Remote A：本地运行 `herdr --remote`
+
+先把 bridge 主程序和 fish 配置同步到远端。然后在本机 Ghostty shell 中连接远端 herdr：
+
+```fish
+herdr --remote nvidia
+```
+
+本地进程只是 attached client；herdr server、pane、Codex、bridge 与 socket 都在 `nvidia`。进入远端 managed pane 后执行：
+
+```fish
+# 仅更新前已经打开的 pane 需要 source
+source ~/.config/fish/conf.d/herdr-ghostty-title-bridge.fish
+herdr-title-restart
+codex
+```
+
+新建的远端 pane 已自动加载配置，可以省略 `source`。多个更新前已经打开的 pane 需要分别重启各自的 bridge。
+
+### Remote B：SSH 后直接运行远端 herdr
+
+在本机 Ghostty shell 中先 SSH，再在远端 shell 启动 herdr：
+
+```fish
+ssh nvidia
+herdr
+```
+
+进入远端 herdr managed pane 后运行：
+
+```fish
+codex
+```
+
+需要重启 title bridge 时，仍在该 managed pane 中运行 `herdr-title-restart`。SSH 登录后的外层远端 shell 没有 `HERDR_ENV=1`，不能在那里重启 bridge。OSC title 会由远端 herdr client 经 SSH PTY 返回本机 Ghostty。
+
+本机日志位于 `~/Library/Logs/herdr-ghostty-title-bridge/`；远端 Linux 日志位于 `~/.local/state/herdr-ghostty-title-bridge/`。可用以下命令确认 bridge PID 仍存活：
+
+```fish
+kill -0 "$__HERDR_GHOSTTY_TITLE_BRIDGE_PID"; and echo "tab title bridge 正在运行"
+```
 
 ## 测试
 
@@ -173,9 +235,9 @@ tail -f ~/Library/Logs/herdr-ghostty-title-bridge/*.log
 - herdr public pane/tab id 在 restore/compact/move 后可能变化或被复用；bridge 建立 tab 订阅前用 fish PID 与两次 fresh snapshot 确认 anchor，再缓存稳定 `terminal_id`。运行期 reconcile 只按该 `terminal_id` 从 fresh snapshot 定位，不扫描 process info；pane 集合变化时才断开并重新订阅。
 - 若多个 Ghostty tab attach 同一个 herdr server，herdr 只有一个 foreground attached client。需要严格的 tab 级独立状态时，每个 Ghostty tab 使用不同 named session：`herdr --session <name>`。
 
-## `herdr --remote` 使用
+## 远程部署要求
 
-remote attach 时本地 herdr 是 thin client，server、pane、Codex integration 与 socket 都位于远端主机。因此 bridge 主程序和 fish conf 也必须安装在远端；只安装 Mac 本地文件不会生效。
+使用 `herdr --remote` 或 SSH 后直接运行远端 herdr 时，server、pane、Codex integration 与 socket 都位于远端主机。因此 bridge 主程序和 fish conf 也必须安装在远端；只安装 Mac 本地文件不会生效。
 
 nvidia 运行时需要具备以下文件：
 
@@ -186,13 +248,7 @@ nvidia 运行时需要具备以下文件：
 
 测试和 README 保留在远端 dots checkout 的 `scripts/herdr-ghostty-title-bridge/`。更新仓库后让 Dotbot 链接主程序，或手动确认 `~/.local/bin/herdr-ghostty-title-bridge.py` 指向仓库版本。不要在未 review 的情况下运行会清理 home 的完整安装流程。
 
-对于部署前已经存在的 remote pane，在该 pane 的 shell 中执行一次：
-
-```fish
-source ~/.config/fish/conf.d/herdr-ghostty-title-bridge.fish
-```
-
-如果 Codex 正占用前台，先退出到 fish 再执行 `source`，然后重新运行 `codex`。新建的 remote pane 会自动加载配置。
+两种远程入口的启动、`source` 与快速重启命令见“使用与快速重启”。
 
 Linux 日志路径：
 

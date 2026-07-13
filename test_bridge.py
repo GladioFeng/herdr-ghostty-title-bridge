@@ -110,6 +110,15 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("--tab-id", config)
         self.assertIn("HERDR_TAB_ID", config)
 
+    def test_fish_config_exposes_safe_restart_command(self):
+        config = FISH_CONFIG.read_text(encoding="utf-8")
+        self.assertIn("function herdr-title-restart", config)
+        self.assertIn('command ps -p "$old_pid" -o command=', config)
+        self.assertIn(
+            'source "$HOME/.config/fish/conf.d/herdr-ghostty-title-bridge.fish"',
+            config,
+        )
+
     def test_status_titles_match_requested_labels(self):
         bridge = load_bridge()
         expected = {
