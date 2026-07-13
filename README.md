@@ -35,18 +35,7 @@ foreground herdr client ── OSC title ──▶ Ghostty current tab
 
 直接从 herdr 内部 pane 向 `/dev/tty` 写 OSC 只会写入 herdr 管理的内层 PTY，不能可靠越过 multiplexer 更新外层 Ghostty。默认 fish 配置因此使用 herdr 0.7.3 提供的 `client.window_title.set`；herdr foreground client 再更新外层 terminal title。
 
-脚本仍提供严格的 direct OSC transport，适合 bridge 本身运行在 Ghostty 外层 shell、并且调用方能提供正确 pane id 的情况：
-
-```fish
-~/.local/bin/herdr-ghostty-title-bridge.py \
-  --socket "$HERDR_SOCKET_PATH" \
-  --pane-id "$HERDR_PANE_ID" \
-  --transport osc \
-  --tty (tty) \
-  --terminal-pid "$fish_pid"
-```
-
-OSC payload 固定为 `ESC ] 0 ; title BEL`，标题中的控制字符会先删除，避免 escape injection。
+脚本保留严格的 direct OSC transport，供下文 `--test-title` 在 Ghostty 外层 shell 手动验收。正式同步统一使用 `herdr-client`。OSC payload 固定为 `ESC ] 0 ; title BEL`，标题中的控制字符会先删除，避免 escape injection。
 
 ## 安全边界
 
@@ -78,7 +67,7 @@ fish 配置只在以下条件全部满足时启动：
 
 bridge 断线后按 `0.5s → 1s → 2s ... → 30s` 自动重连。该 timer 仅用于 socket 故障恢复，不查询 agent 状态。
 
-这里有意不提供 LaunchAgent：tab scope 依赖每个 managed pane 动态生成的 `HERDR_SOCKET_PATH`、`HERDR_PANE_ID`、`HERDR_TAB_ID` 与 `$fish_pid`，而用户级 `launchd` 进程没有这些 session 身份，容易订阅错误 tab。fish `conf.d` 才是正确的 per-session 启动入口；此前的 plist 备用方案不再保留。
+这里有意不提供 LaunchAgent：tab 聚合依赖每个 managed pane 动态生成的 `HERDR_SOCKET_PATH`、`HERDR_PANE_ID`、`HERDR_TAB_ID` 与 `$fish_pid`，而用户级 `launchd` 进程没有这些 session 身份，容易订阅错误 tab。fish `conf.d` 才是正确的 per-session 启动入口；此前的 plist 备用方案不再保留。
 
 ## 使用与快速重启
 
@@ -169,15 +158,7 @@ git -C $repo diff --check
 git -C $repo diff --cached --check
 ```
 
-fake server 会先返回 `idle` snapshot，再推送 `blocked → unknown` event；预期标题记录：
-
-```text
-🟢 Codex Idle | project
-🔴 Codex Blocked | project
-(empty title / clear)
-```
-
-tab 聚合测试还会验证以下状态转换：
+fake server 的 tab 聚合测试会验证以下状态转换：
 
 ```text
 🔴 api | 🟢 tests
@@ -226,7 +207,7 @@ tail -f ~/Library/Logs/herdr-ghostty-title-bridge/*.log
 
 ## 多 tab 与 PID/session 隔离
 
-- 默认 `--scope tab`，使用 `HERDR_TAB_ID` 聚合同一 tab 内所有 Codex panes。
+- bridge 固定使用 `HERDR_TAB_ID` 聚合同一 tab 内所有 Codex panes。
 - pane 名称优先使用 `label`，其次使用 `title`，最后回退到 `pane_id`。
 - 标题格式为 `🔴 api | 🟡 tests | 🔵 docs`；非 Codex pane 不显示。
 - 只有目标 tab 聚焦时才更新标题；后台 tab 的状态变化不会覆盖当前标题。

@@ -8,10 +8,10 @@
 # 3. 通过安全 OSC 或 herdr client API 更新标题，断线后按稳定时长退避重连。
 #
 # 必需输入：
-# - herdr Unix socket；managed pane 模式还需要 HERDR_PANE_ID。
+# - herdr Unix socket；managed pane 模式还需要 HERDR_PANE_ID、HERDR_TAB_ID。
 #
 # 预期输出：
-# - Ghostty tab 标题显示 Codex 状态与当前 git repo/工作目录名称。
+# - Ghostty tab 标题显示当前 tab 各 Codex pane 的状态与名称。
 
 """Event-driven bridge between herdr agent state and a Ghostty tab title."""
 
@@ -142,22 +142,6 @@ def project_name(cwd: Optional[Union[str, os.PathLike]]) -> str:
     return path.name or str(path)
 
 
-def subscription_request(pane_id: str, request_id: str) -> dict[str, Any]:
-    """构造 herdr protocol 16 的 per-pane 订阅。"""
-    return {
-        "id": request_id,
-        "method": "events.subscribe",
-        "params": {
-            "subscriptions": [
-                {"type": "pane.agent_status_changed", "pane_id": pane_id},
-                {"type": "pane.focused"},
-                {"type": "pane.moved"},
-                {"type": "pane.closed"},
-            ]
-        },
-    }
-
-
 def tab_subscription_request(
     pane_ids: list[str], request_id: str
 ) -> dict[str, Any]:
@@ -192,9 +176,7 @@ def event_data(message: dict[str, Any]) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def agent_status_change_event(
-    message: dict[str, Any], pane_id: Optional[str] = None
-) -> Optional[tuple[str, str]]:
+def agent_status_change_event(message: dict[str, Any]) -> Optional[tuple[str, str]]:
     """提取所有合法 agent status 变更，包括 unknown 与 agent 切换。"""
     if event_name(message) not in {
         "pane.agent_status_changed",
@@ -206,28 +188,7 @@ def agent_status_change_event(
     status = data.get("agent_status")
     if not isinstance(actual_pane, str) or status not in AGENT_STATUSES:
         return None
-    if pane_id is not None and actual_pane != pane_id:
-        return None
     return status, actual_pane
-
-
-def focused_pane_event(message: dict[str, Any]) -> Optional[str]:
-    if event_name(message) not in {"pane.focused", "pane_focused"}:
-        return None
-    pane_id = event_data(message).get("pane_id")
-    return pane_id if isinstance(pane_id, str) else None
-
-
-def moved_pane_event(message: dict[str, Any]) -> Optional[tuple[str, str]]:
-    if event_name(message) not in {"pane.moved", "pane_moved"}:
-        return None
-    data = event_data(message)
-    previous = data.get("previous_pane_id")
-    pane = data.get("pane")
-    current = pane.get("pane_id") if isinstance(pane, dict) else None
-    if isinstance(previous, str) and isinstance(current, str):
-        return previous, current
-    return None
 
 
 def resolve_socket_path(value: Optional[str]) -> Path:
@@ -467,18 +428,14 @@ def one_shot_request(
         return client.response(req_id)
 
 
-def snapshot_payload(result: dict[str, Any]) -> dict[str, Any]:
-    """解包 protocol 16 的 {type: session_snapshot, snapshot: ...}。"""
-    payload = result.get("snapshot")
-    if result.get("type") == "session_snapshot" and isinstance(payload, dict):
-        return payload
-    # 保留 direct payload 兼容，便于旧版 herdr 与测试 fixture 使用。
-    return result
-
-
 def snapshot(socket_path: Path) -> dict[str, Any]:
     result = one_shot_request(socket_path, "session.snapshot", {})
-    return snapshot_payload(result)
+    payload = result.get("snapshot")
+    if result.get("type") != "session_snapshot" or not isinstance(payload, dict):
+        raise BridgeError(
+            f"session.snapshot 返回未知 schema：{safe_error_text(result)}"
+        )
+    return payload
 
 
 def panes_from_snapshot(result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -516,21 +473,6 @@ def pane_id_from_process_infos(
             pane_id = info.get("pane_id")
             return pane_id if isinstance(pane_id, str) else None
     return None
-
-
-def recover_pane_id(
-    socket_path: Path, initial: dict[str, Any], terminal_pid: str
-) -> Optional[str]:
-    """旧 public id 失效时，对当前 snapshot pane 做一次 PID identity 解析。"""
-    process_infos: list[dict[str, Any]] = []
-    for pane in panes_from_snapshot(initial):
-        pane_id = pane.get("pane_id")
-        if not isinstance(pane_id, str):
-            continue
-        info = process_info_for_pane(socket_path, pane_id)
-        if info is not None:
-            process_infos.append(info)
-    return pane_id_from_process_infos(process_infos, terminal_pid)
 
 
 def process_info_for_pane(
@@ -645,11 +587,6 @@ def format_tab_title(panes: list[dict[str, Any]], tab_id: str) -> str:
     return sanitize_title(" | ".join(items))
 
 
-def pane_project(pane: dict[str, Any], fallback: Optional[str]) -> str:
-    cwd = pane.get("foreground_cwd") or pane.get("cwd") or fallback or Path.cwd()
-    return project_name(cwd)
-
-
 class TitleSink:
     def set(self, title: str) -> Optional[bool]:
         raise NotImplementedError
@@ -727,16 +664,6 @@ class HerdrClientTitleSink(TitleSink):
             {},
         )
         return self._delivery(result, "cleared")
-
-
-def update_from_pane(
-    pane: dict[str, Any], sink: TitleSink, project_fallback: Optional[str]
-) -> None:
-    status = pane.get("agent_status")
-    if status not in STATUSES or not pane_is_codex(pane):
-        sink.clear()
-        return
-    sink.set(format_title(status, pane_project(pane, project_fallback)))
 
 
 def tab_pane_order(initial: dict[str, Any], tab_id: str) -> list[str]:
@@ -1032,96 +959,6 @@ def run_tab_subscription(
             event_reader.close()
 
 
-def refresh_pane(socket_path: Path, pane_id: str) -> Optional[dict[str, Any]]:
-    try:
-        result = one_shot_request(socket_path, "pane.get", {"pane_id": pane_id})
-    except BridgeError as error:
-        LOG.debug("刷新 pane %s 失败：%s", pane_id, safe_error_text(error))
-        return None
-    pane = result.get("pane")
-    return pane if isinstance(pane, dict) else None
-
-
-def run_pane_subscription(
-    socket_path: Path,
-    pane_id: str,
-    sink: TitleSink,
-    project_fallback: Optional[str],
-    terminal_pid: Optional[str] = None,
-    *,
-    on_subscribed: Optional[Callable[[], None]] = None,
-) -> None:
-    initial = snapshot(socket_path)
-    pane = find_pane(initial, pane_id)
-    if pane is None and terminal_pid:
-        recovered_pane_id = recover_pane_id(socket_path, initial, terminal_pid)
-        if recovered_pane_id:
-            LOG.info(
-                "pane id 已变化：%s -> %s（terminal_pid=%s）",
-                pane_id,
-                recovered_pane_id,
-                terminal_pid,
-            )
-            pane_id = recovered_pane_id
-            pane = find_pane(initial, pane_id)
-    if pane is None:
-        raise BridgeError(
-            f"snapshot 中没有 pane {pane_id}，且无法通过 terminal_pid={terminal_pid} 恢复"
-        )
-    active = bool(pane.get("focused"))
-    if active:
-        update_from_pane(pane, sink, project_fallback)
-
-    sub_id = request_id("subscribe")
-    with JsonLineSocket(socket_path) as client:
-        client.send(subscription_request(pane_id, sub_id))
-        if client.socket is not None:
-            client.socket.settimeout(None)
-        event_reader = SocketEventReader(client)
-        event_reader.start()
-        try:
-            pending = wait_for_subscription_ack(
-                event_reader,
-                sub_id,
-                timeout=ACK_TIMEOUT_SECONDS,
-            )
-            if on_subscribed is not None:
-                on_subscribed()
-            while True:
-                item = pending.popleft() if pending else event_reader.get(None)
-                kind, _received_at, value = item
-                if kind == "error":
-                    if isinstance(value, BridgeError):
-                        raise value
-                    raise BridgeError(
-                        f"读取 herdr event stream 失败：{safe_error_text(value)}"
-                    )
-                if not isinstance(value, dict):
-                    continue
-                message = value
-                moved = moved_pane_event(message)
-                if moved and moved[0] == pane_id:
-                    raise TargetMoved(f"pane id changed: {moved[0]} -> {moved[1]}")
-
-                focused = focused_pane_event(message)
-                if focused is not None:
-                    active = focused == pane_id
-                    if active:
-                        refreshed = refresh_pane(socket_path, pane_id) or pane
-                        pane = refreshed
-                        update_from_pane(pane, sink, project_fallback)
-                    continue
-
-                parsed = agent_status_change_event(message, pane_id)
-                if parsed is not None:
-                    data = event_data(message)
-                    pane.update(data)
-                    if active:
-                        update_from_pane(pane, sink, project_fallback)
-        finally:
-            event_reader.close()
-
-
 def instance_lock_directory(
     environ: Optional[dict[str, str]] = None,
     home: Optional[Path] = None,
@@ -1223,19 +1060,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--tab-id", default=os.environ.get("HERDR_TAB_ID"), help="目标 herdr tab id"
     )
     parser.add_argument(
-        "--scope",
-        choices=("pane", "tab"),
-        default="tab" if os.environ.get("HERDR_TAB_ID") else "pane",
-        help="pane=单 Codex；tab=当前 tab 聚合",
-    )
-    parser.add_argument(
         "--transport",
         choices=("osc", "herdr-client"),
         default="herdr-client" if os.environ.get("HERDR_ENV") == "1" else "osc",
     )
     parser.add_argument("--tty", help="OSC 输出 TTY，例如 /dev/ttys003")
     parser.add_argument("--terminal-pid", default=str(os.getppid()))
-    parser.add_argument("--project", help="无法从 pane cwd 推导时的 project 名称/路径")
+    parser.add_argument("--project", help="单次测试标题使用的 project 名称/路径")
     parser.add_argument("--reconnect-min", type=float, default=0.5)
     parser.add_argument("--reconnect-max", type=float, default=30.0)
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING"), default="INFO")
@@ -1266,10 +1097,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
     socket_path = resolve_socket_path(args.socket)
-    if args.scope == "pane" and not args.pane_id and not args.test_title:
-        raise BridgeError("pane scope 需要 --pane-id 或 HERDR_PANE_ID")
-    if args.scope == "tab" and not args.tab_id and not args.test_title:
-        raise BridgeError("tab scope 需要 --tab-id 或 HERDR_TAB_ID")
+    if not args.tab_id and not args.test_title:
+        raise BridgeError("需要 --tab-id 或 HERDR_TAB_ID")
     lock = acquire_instance_lock(args.terminal_pid, args.pane_id)
     sink = make_sink(args, socket_path)
     try:
@@ -1288,26 +1117,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         while True:
             subscribed_at = None
             try:
-                LOG.info("连接 %s（scope=%s, pane=%s）", socket_path, args.scope, args.pane_id)
-                if args.scope == "pane":
-                    run_pane_subscription(
-                        socket_path,
-                        args.pane_id,
-                        sink,
-                        args.project,
-                        args.terminal_pid,
-                        on_subscribed=mark_subscribed,
-                    )
-                elif args.scope == "tab":
-                    run_tab_subscription(
-                        socket_path,
-                        args.tab_id,
-                        sink,
-                        anchor_pane_id=args.pane_id,
-                        terminal_pid=args.terminal_pid,
-                        on_subscribed=mark_subscribed,
-                    )
-            except (BridgeError, OSError, TimeoutError, json.JSONDecodeError) as error:
+                LOG.info(
+                    "连接 %s（tab=%s, pane=%s）",
+                    socket_path,
+                    args.tab_id,
+                    args.pane_id,
+                )
+                run_tab_subscription(
+                    socket_path,
+                    args.tab_id,
+                    sink,
+                    anchor_pane_id=args.pane_id,
+                    terminal_pid=args.terminal_pid,
+                    on_subscribed=mark_subscribed,
+                )
+            except (BridgeError, OSError) as error:
                 if (
                     subscribed_at is not None
                     and time.monotonic() - subscribed_at

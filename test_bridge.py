@@ -16,7 +16,6 @@
 
 """herdr Ghostty title bridge 的标准库单元测试与 fake-socket 集成测试。"""
 
-from contextlib import redirect_stderr
 import importlib.util
 import io
 import json
@@ -73,12 +72,6 @@ class BridgeTests(unittest.TestCase):
             fish_config,
         )
 
-    def test_cli_rejects_removed_focused_scope(self):
-        bridge = load_bridge()
-        with redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit):
-                bridge.parse_args(["--scope", "focused"])
-
     def test_fish_config_checks_recorded_bridge_pid_liveness(self):
         config = FISH_CONFIG.read_text(encoding="utf-8")
         self.assertIn(
@@ -104,11 +97,11 @@ class BridgeTests(unittest.TestCase):
             "remote Linux 不应把 bridge 日志写到 macOS 的 ~/Library/Logs",
         )
 
-    def test_fish_config_starts_tab_aggregation_scope(self):
+    def test_fish_config_starts_tab_aggregation(self):
         config = FISH_CONFIG.read_text(encoding="utf-8")
-        self.assertIn("--scope tab", config)
         self.assertIn("--tab-id", config)
         self.assertIn("HERDR_TAB_ID", config)
+        self.assertNotIn("--scope", config)
 
     def test_fish_config_exposes_safe_restart_command(self):
         config = FISH_CONFIG.read_text(encoding="utf-8")
@@ -597,23 +590,7 @@ class BridgeTests(unittest.TestCase):
         self.assertIn('chmod 700 "$bridge_log_dir"', config)
         self.assertIn('chmod 600 "$bridge_log"', config)
 
-    def test_subscription_is_scoped_to_one_pane(self):
-        bridge = load_bridge()
-        request = bridge.subscription_request("w5:p1", "sub-test")
-        self.assertEqual(request["method"], "events.subscribe")
-        self.assertIn(
-            {
-                "type": "pane.agent_status_changed",
-                "pane_id": "w5:p1",
-            },
-            request["params"]["subscriptions"],
-        )
-        self.assertIn(
-            {"type": "pane.focused"},
-            request["params"]["subscriptions"],
-        )
-
-    def test_protocol_16_session_snapshot_wrapper_is_unwrapped(self):
+    def test_snapshot_requires_protocol_16_wrapper(self):
         bridge = load_bridge()
         result = {
             "type": "session_snapshot",
@@ -622,10 +599,15 @@ class BridgeTests(unittest.TestCase):
                 "panes": [{"pane_id": "w6:p1"}],
             },
         }
-        self.assertEqual(
-            bridge.snapshot_payload(result)["panes"],
-            [{"pane_id": "w6:p1"}],
-        )
+        with mock.patch.object(bridge, "one_shot_request", return_value=result):
+            self.assertEqual(
+                bridge.snapshot(Path("/tmp/fake-herdr.sock"))["panes"],
+                [{"pane_id": "w6:p1"}],
+            )
+        with mock.patch.object(
+            bridge, "one_shot_request", return_value=result["snapshot"]
+        ), self.assertRaises(bridge.BridgeError):
+            bridge.snapshot(Path("/tmp/fake-herdr.sock"))
 
     def test_stale_pane_id_can_be_recovered_from_shell_pid(self):
         bridge = load_bridge()
@@ -642,49 +624,7 @@ class BridgeTests(unittest.TestCase):
             "w1:p2",
         )
 
-    def test_recover_pane_id_queries_process_info_once_per_snapshot_pane(self):
-        bridge = load_bridge()
-        with tempfile.TemporaryDirectory() as tmp:
-            socket_path = Path(tmp) / "herdr.sock"
-            ready = threading.Event()
-            received_methods = []
-
-            def server():
-                listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                listener.bind(str(socket_path))
-                os.chmod(socket_path, 0o600)
-                listener.listen(1)
-                ready.set()
-                with listener:
-                    connection, _ = listener.accept()
-                    with connection, connection.makefile("rb") as reader:
-                        request = json.loads(reader.readline())
-                        received_methods.append(request["method"])
-                        response = {
-                            "id": request["id"],
-                            "result": {
-                                "type": "pane_process_info",
-                                "process_info": {
-                                    "pane_id": "w1:p1",
-                                    "shell_pid": 8765,
-                                    "foreground_processes": [],
-                                },
-                            },
-                        }
-                        connection.sendall((json.dumps(response) + "\n").encode())
-
-            thread = threading.Thread(target=server, daemon=True)
-            thread.start()
-            self.assertTrue(ready.wait(2), "fake herdr socket 未就绪")
-            initial = {"panes": [{"pane_id": "w1:p1"}]}
-            self.assertEqual(
-                bridge.recover_pane_id(socket_path, initial, "8765"),
-                "w1:p1",
-            )
-            thread.join(2)
-            self.assertEqual(received_methods, ["pane.process_info"])
-
-    def test_tab_scope_validates_anchor_pid_before_reused_tab_id(self):
+    def test_tab_anchor_validates_pid_before_reused_tab_id(self):
         bridge = load_bridge()
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1272,8 +1212,6 @@ class BridgeTests(unittest.TestCase):
         ):
             result = bridge.main(
                 [
-                    "--scope",
-                    "tab",
                     "--tab-id",
                     "w1:t1",
                     "--pane-id",
@@ -1324,8 +1262,6 @@ class BridgeTests(unittest.TestCase):
         ):
             result = bridge.main(
                 [
-                    "--scope",
-                    "tab",
                     "--tab-id",
                     "w1:t1",
                     "--pane-id",
@@ -1341,104 +1277,6 @@ class BridgeTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual(sleeps, [1.0, 1.0])
-
-    def test_fake_socket_stream_drives_idle_blocked_then_unknown_clear(self):
-        bridge = load_bridge()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            socket_path = Path(tmp) / "herdr.sock"
-            fake_project = Path(tmp) / "project"
-            (fake_project / ".git").mkdir(parents=True)
-            ready = threading.Event()
-
-            def server():
-                listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                listener.bind(str(socket_path))
-                os.chmod(socket_path, 0o600)
-                listener.listen(2)
-                ready.set()
-                with listener:
-                    connection, _ = listener.accept()
-                    with connection, connection.makefile("rb") as reader:
-                        request = json.loads(reader.readline())
-                        response = {
-                            "id": request["id"],
-                            "result": {
-                                "type": "session_snapshot",
-                                "snapshot": {
-                                    "version": "0.7.3",
-                                    "protocol": 16,
-                                    "workspaces": [],
-                                    "tabs": [],
-                                    "layouts": [],
-                                    "agents": [],
-                                    "focused_pane_id": "w5:p1",
-                                    "panes": [
-                                        {
-                                            "pane_id": "w5:p1",
-                                            "focused": True,
-                                            "agent": "codex",
-                                            "agent_status": "idle",
-                                            "foreground_cwd": str(fake_project),
-                                        }
-                                    ],
-                                },
-                            },
-                        }
-                        connection.sendall((json.dumps(response) + "\n").encode())
-
-                    connection, _ = listener.accept()
-                    with connection, connection.makefile("rb") as reader:
-                        request = json.loads(reader.readline())
-                        connection.sendall(
-                            (
-                                json.dumps(
-                                    {
-                                        "id": request["id"],
-                                        "result": {"type": "events_subscribed"},
-                                    }
-                                )
-                                + "\n"
-                            ).encode()
-                        )
-                        event = {
-                            "event": "pane_agent_status_changed",
-                            "data": {
-                                "type": "pane_agent_status_changed",
-                                "pane_id": "w5:p1",
-                                "workspace_id": "w5",
-                                "agent_status": "blocked",
-                                "agent": "codex",
-                            },
-                        }
-                        connection.sendall((json.dumps(event) + "\n").encode())
-                        unknown = {
-                            "event": "pane_agent_status_changed",
-                            "data": {
-                                "type": "pane_agent_status_changed",
-                                "pane_id": "w5:p1",
-                                "workspace_id": "w5",
-                                "agent_status": "unknown",
-                                "agent": "codex",
-                            },
-                        }
-                        connection.sendall((json.dumps(unknown) + "\n").encode())
-
-            thread = threading.Thread(target=server, daemon=True)
-            thread.start()
-            self.assertTrue(ready.wait(2), "fake herdr socket 未就绪")
-            sink = RecordingSink()
-            with self.assertRaises(bridge.BridgeError):
-                bridge.run_pane_subscription(socket_path, "w5:p1", sink, None)
-            thread.join(2)
-            self.assertEqual(
-                sink.titles,
-                [
-                    "🟢 Codex Idle | project",
-                    "🔴 Codex Blocked | project",
-                    "",
-                ],
-            )
 
     def test_fake_socket_tab_stream_aggregates_and_updates_titles(self):
         bridge = load_bridge()
