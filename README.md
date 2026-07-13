@@ -1,0 +1,227 @@
+# herdr → Ghostty Codex title bridge
+
+## TL;DR
+
+bridge 使用 herdr 0.7.3 / protocol 16 的 Unix socket event API；标题聚合当前 tab 内所有 Codex pane，并把历史 replay burst 合并为一次 authoritative snapshot，不执行 `herdr agent list` 轮询。
+
+----------------------------------------
+
+## 验证基线
+
+- `herdr 0.7.3`，socket protocol `16`。
+- 本地 server 默认 socket 路径是 `~/.config/herdr/herdr.sock`；remote attach 使用远端环境提供的 `HERDR_SOCKET_PATH`。
+- 本轮代码已在 macOS 系统 Python 3.9 与当前 Python 3.14 完成标准库测试，并在本地 herdr 0.7.3 完成 snapshot + subscription ACK 的只读 live 验证；最新版尚未部署到 `nvidia`，remote live 状态仍需部署后验证。
+- Codex integration 是 `current (v6)`，入口为 `~/.codex/herdr-agent-state.sh`。
+- Codex integration 只在 `HERDR_ENV=1` 且存在 `HERDR_SOCKET_PATH`、`HERDR_PANE_ID` 时生效；不要在 herdr 外启动 Codex 后期待 herdr 状态事件。
+- fish 自动启动不依赖远端不存在的 `TERM_PROGRAM=ghostty`；现有 `fish_title` 保持不变。
+- 安装版 schema 确认状态为 `idle|working|blocked|done|unknown`，目标事件为 `pane.agent_status_changed`。
+- protocol 16 的 `session.snapshot` 数据位于 `result.snapshot`；bridge 会先解包该 wrapper，再读取 `panes`。
+
+## 架构与边界
+
+```text
+Codex screen/session integration
+          │ pane agent state
+          ▼
+herdr server Unix socket
+          │ initial snapshot + events.subscribe stream
+          │ control replay quiet/max window → coalesced fresh snapshot
+          ▼
+bridge (one per managed pane)
+          │ client.window_title.set
+          ▼
+foreground herdr client ── OSC title ──▶ Ghostty current tab
+```
+
+直接从 herdr 内部 pane 向 `/dev/tty` 写 OSC 只会写入 herdr 管理的内层 PTY，不能可靠越过 multiplexer 更新外层 Ghostty。默认 fish 配置因此使用 herdr 0.7.3 提供的 `client.window_title.set`；herdr foreground client 再更新外层 terminal title。
+
+脚本仍提供严格的 direct OSC transport，适合 bridge 本身运行在 Ghostty 外层 shell、并且调用方能提供正确 pane id 的情况：
+
+```fish
+~/.local/bin/herdr-ghostty-title-bridge.py \
+  --socket "$HERDR_SOCKET_PATH" \
+  --pane-id "$HERDR_PANE_ID" \
+  --transport osc \
+  --tty (tty) \
+  --terminal-pid "$fish_pid"
+```
+
+OSC payload 固定为 `ESC ] 0 ; title BEL`，标题中的控制字符会先删除，避免 escape injection。
+
+## 安全边界
+
+- 连接前后都以 `lstat` 校验 socket 是当前用户所有、无 group/other 权限的 Unix socket；直接父目录必须属于当前用户且不可被 group/other 写入，连接期间 inode 变化会拒绝。
+- 单个 NDJSON frame 最大 `1 MiB`；订阅 ACK 使用绝对 `5s` deadline，ACK 前事件与 reader queue 都限制为 `1024` 条，超限后断开重连。
+- direct OSC 使用 `O_NOFOLLOW` 打开，并在 open 后通过 `fstat`、owner、character-device 与 `isatty` 校验；partial write 会循环写完。
+- lock 目录/文件收紧为 `0700/0600`，拒绝 symlink 与 hard link；fish log 目录/文件同样为 `0700/0600`，pane id 先完整白名单化并限长。
+- 外部错误以单行 bounded repr 记录，最长 `512` 字符。剩余边界：frame 与 event count 是分别限流，最坏内存尚未按总 bytes 预算；普通 one-shot RPC 仍是 per-read timeout；日志也没有 rotation。socket 仅允许当前用户访问，但长期运行仍需管理历史日志容量。
+
+## 仓库文件与部署路径
+
+- `scripts/herdr-ghostty-title-bridge/herdr-ghostty-title-bridge.py`：bridge 主程序，仅 Python 标准库。
+- `scripts/herdr-ghostty-title-bridge/test_bridge.py`：单元与 fake-socket MVP 测试。
+- `.config/fish/conf.d/herdr-ghostty-title-bridge.fish`：tab 聚合模式自动启动。
+- `install.conf.yaml`：将主程序链接到 `~/.local/bin/herdr-ghostty-title-bridge.py`。
+
+herdr、Codex、Ghostty 原始配置没有修改。`~/.config/fish` 已由 dots 管理，因此无需为该 conf.d 文件增加重复链接。
+
+## 自动启动与正式启动命令
+
+fish 配置只在以下条件全部满足时启动：
+
+1. interactive fish；
+2. `HERDR_ENV=1`；
+3. `HERDR_SOCKET_PATH`、`HERDR_PANE_ID` 和 `HERDR_TAB_ID` 存在；
+4. `~/.local/bin/herdr-ghostty-title-bridge.py` 可执行。
+
+配置会记录当前 pane 的 bridge PID；再次 `source` 时用 `kill -0` 检查该 PID。进程仍存活则避免重复启动，进程已经退出则自动重新启动，不再依赖永久 pane marker。
+
+正式用法是在 Ghostty 中启动 herdr，再在 herdr pane 中运行 Codex：
+
+```fish
+herdr
+codex
+```
+
+对已经打开的 herdr pane，需要新开一个 pane/shell，或在该 pane 中执行一次：
+
+```fish
+source ~/.config/fish/conf.d/herdr-ghostty-title-bridge.fish
+```
+
+bridge 断线后按 `0.5s → 1s → 2s ... → 30s` 自动重连。该 timer 仅用于 socket 故障恢复，不查询 agent 状态。
+
+这里有意不提供 LaunchAgent：tab scope 依赖每个 managed pane 动态生成的 `HERDR_SOCKET_PATH`、`HERDR_PANE_ID`、`HERDR_TAB_ID` 与 `$fish_pid`，而用户级 `launchd` 进程没有这些 session 身份，容易订阅错误 tab。fish `conf.d` 才是正确的 per-session 启动入口；此前的 plist 备用方案不再保留。
+
+## 测试
+
+### 1. 静态与 fake-socket MVP
+
+```fish
+set -l repo ~/code/dots
+set -l bridge_dir $repo/scripts/herdr-ghostty-title-bridge
+PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 $bridge_dir/test_bridge.py
+PYTHONDONTWRITEBYTECODE=1 python3 $bridge_dir/test_bridge.py
+fish -n $repo/.config/fish/conf.d/herdr-ghostty-title-bridge.fish
+git -C $repo diff --check
+git -C $repo diff --cached --check
+```
+
+fake server 会先返回 `idle` snapshot，再推送 `blocked → unknown` event；预期标题记录：
+
+```text
+🟢 Codex Idle | project
+🔴 Codex Blocked | project
+(empty title / clear)
+```
+
+tab 聚合测试还会验证以下状态转换：
+
+```text
+🔴 api | 🟢 tests
+🔴 api | 🔴 tests
+🔴 api | 🟡 tests
+🔴 api
+(empty title / clear)
+```
+
+### 2. replay 性能接受测试
+
+这不是依赖机器速度的 microbenchmark，而是直接计数 API 放大倍数：fake server 注入 `100` 条交错的 stale/current `layout.updated` replay，并包含 ACK 前状态事件。接受条件是：
+
+- 初始化之外只出现 `1` 次 fresh `session.snapshot`；
+- 运行期 replay reconcile 不调用 `pane.process_info`；
+- 历史 reversed layout 不改变标题顺序；
+- ACK 前与 burst 后的 status event 都不会丢失，`unknown` 或 agent 切换会移除旧状态标题。
+
+对应测试为 `test_fake_socket_tab_stream_aggregates_and_updates_titles`；另一个 backlog 测试会让 replay 在 ACK 前等待超过 `250ms`，仍要求只有一次 fresh snapshot。
+
+### 3. 只测 OSC 格式
+
+在普通 Ghostty shell 中运行；它不连接 herdr：
+
+```fish
+~/.local/bin/herdr-ghostty-title-bridge.py \
+  --transport osc \
+  --tty (tty) \
+  --terminal-pid "$fish_pid" \
+  --project title-test \
+  --test-title working
+```
+
+预期当前 Ghostty tab 变为 `🟡 Codex Working | title-test`。之后 fish 的 `fish_title` 可能在下一个 prompt 恢复常规标题，这是单次测试的正常现象。
+
+### 4. live event 验证
+
+启动 herdr 后，可以在 managed pane 中检查 live 状态：
+
+```fish
+herdr api snapshot | jq '.panes[] | {pane_id, agent, agent_status, foreground_cwd}'
+tail -f ~/Library/Logs/herdr-ghostty-title-bridge/*.log
+```
+
+然后在该 herdr pane 中启动 Codex，观察 `working / blocked / done / idle`。这里的 `api snapshot` 是一次性人工诊断，不是 bridge 的轮询机制。
+
+## 多 tab 与 PID/session 隔离
+
+- 默认 `--scope tab`，使用 `HERDR_TAB_ID` 聚合同一 tab 内所有 Codex panes。
+- pane 名称优先使用 `label`，其次使用 `title`，最后回退到 `pane_id`。
+- 标题格式为 `🔴 api | 🟡 tests | 🔵 docs`；非 Codex pane 不显示。
+- 只有目标 tab 聚焦时才更新标题；后台 tab 的状态变化不会覆盖当前标题。
+- `layout.updated`、focus 与 lifecycle replay 只标记 control dirty；bridge 在 `50ms` quiet window 或 `250ms` hard deadline 后统一读取一次 fresh snapshot，不信任 replay 排列顺序，也不做轮询。snapshot 开始前已接收的 backlog 会被该 snapshot 一次覆盖。
+- lock key 使用 `$fish_pid + HERDR_PANE_ID`。Ghostty 单一 app PID 可承载多个 tab，所以不能只用 Ghostty app PID 做隔离。
+- herdr public pane/tab id 在 restore/compact/move 后可能变化或被复用；bridge 建立 tab 订阅前用 fish PID 与两次 fresh snapshot 确认 anchor，再缓存稳定 `terminal_id`。运行期 reconcile 只按该 `terminal_id` 从 fresh snapshot 定位，不扫描 process info；pane 集合变化时才断开并重新订阅。
+- 若多个 Ghostty tab attach 同一个 herdr server，herdr 只有一个 foreground attached client。需要严格的 tab 级独立状态时，每个 Ghostty tab 使用不同 named session：`herdr --session <name>`。
+
+## `herdr --remote` 使用
+
+remote attach 时本地 herdr 是 thin client，server、pane、Codex integration 与 socket 都位于远端主机。因此 bridge 主程序和 fish conf 也必须安装在远端；只安装 Mac 本地文件不会生效。
+
+nvidia 运行时需要具备以下文件：
+
+```text
+~/.local/bin/herdr-ghostty-title-bridge.py
+~/.config/fish/conf.d/herdr-ghostty-title-bridge.fish
+```
+
+测试和 README 保留在远端 dots checkout 的 `scripts/herdr-ghostty-title-bridge/`。更新仓库后让 Dotbot 链接主程序，或手动确认 `~/.local/bin/herdr-ghostty-title-bridge.py` 指向仓库版本。不要在未 review 的情况下运行会清理 home 的完整安装流程。
+
+对于部署前已经存在的 remote pane，在该 pane 的 shell 中执行一次：
+
+```fish
+source ~/.config/fish/conf.d/herdr-ghostty-title-bridge.fish
+```
+
+如果 Codex 正占用前台，先退出到 fish 再执行 `source`，然后重新运行 `codex`。新建的 remote pane 会自动加载配置。
+
+Linux 日志路径：
+
+```fish
+tail -f ~/.local/state/herdr-ghostty-title-bridge/*.log
+```
+
+remote server 通常没有 `TERM_PROGRAM=ghostty`；fish 配置因此以 `HERDR_ENV=1`、`HERDR_SOCKET_PATH`、`HERDR_PANE_ID` 和 `HERDR_TAB_ID` 作为 managed-pane 判断，不再依赖本地 terminal 环境变量。
+
+本轮代码没有自动 push、pull 或部署到 `nvidia`。完成 commit/pull 后，应在远端重新运行双 Python 测试、`fish -n`，再 source 配置并做 managed-pane live 验证；部署前不要把本地测试结果写成 remote 已验证。
+
+## 查看变更
+
+所有源码、测试、文档与启动配置都位于 dots repository：
+
+```fish
+git -C ~/code/dots status --short
+git -C ~/code/dots diff -- \
+    .config/fish/conf.d/herdr-ghostty-title-bridge.fish \
+    install.conf.yaml \
+    scripts/herdr-ghostty-title-bridge
+git -C ~/code/dots diff --cached -- \
+    .config/fish/conf.d/herdr-ghostty-title-bridge.fish \
+    install.conf.yaml \
+    scripts/herdr-ghostty-title-bridge
+```
+
+## 参考
+
+- herdr Socket API：https://herdr.dev/docs/socket-api/
+- herdr Agents/status authority：https://herdr.dev/docs/agents/
+- Ghostty OSC 0：https://ghostty.org/docs/vt/osc/0
