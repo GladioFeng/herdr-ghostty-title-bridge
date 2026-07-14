@@ -569,7 +569,7 @@ def pane_is_codex(pane: dict[str, Any]) -> bool:
 
 
 def git_repo_branch(cwd: str) -> Optional[str]:
-    """返回 ` repo branch`；不在 Git repo 或查询失败时返回 None。"""
+    """返回 ` repo  branch`；不在 Git repo 或查询失败时返回 None。"""
     try:
         result = subprocess.run(
             ["git", "-C", str(Path(cwd).expanduser()), "rev-parse",
@@ -584,7 +584,7 @@ def git_repo_branch(cwd: str) -> Optional[str]:
     if result.returncode != 0:
         return None
     repo = Path(root).name or root
-    return sanitize_title(f" {repo} {branch}", limit=32) or None
+    return sanitize_title(f" {repo}  {branch}", limit=32) or None
 
 
 def pane_display_name(pane: dict[str, Any]) -> str:
@@ -598,9 +598,9 @@ def pane_display_name(pane: dict[str, Any]) -> str:
     for key in ("foreground_cwd", "cwd"):
         value = pane.get(key)
         if isinstance(value, str):
-            repo = git_repo_branch(value)
-            if repo:
-                return repo
+            name = git_repo_branch(value) or sanitize_title(Path(value).name, limit=32)
+            if name:
+                return name
     pane_id = pane.get("pane_id")
     return sanitize_title(pane_id, limit=32) if isinstance(pane_id, str) else "pane"
 

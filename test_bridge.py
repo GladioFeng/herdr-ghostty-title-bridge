@@ -587,7 +587,7 @@ class BridgeTests(unittest.TestCase):
                         {"pane_id": "w1:p2", "cwd": "/tmp/not-a-repo"}
                     ),
                 ],
-                ["api", "tests", " sample-repo feature/title", "w1:p2"],
+                ["api", "tests", " sample-repo  feature/title", "not-a-repo"],
             )
             self.assertEqual(git_run.call_count, 2)
 

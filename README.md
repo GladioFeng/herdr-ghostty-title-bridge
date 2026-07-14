@@ -210,7 +210,7 @@ tail -f ~/Library/Logs/herdr-ghostty-title-bridge/*.log
 ## workspace 多 tab/pane 与 PID/session 隔离
 
 - bridge 用 `HERDR_TAB_ID` 和 shell PID 确认稳定 anchor，再聚合 anchor 所在 workspace 的所有 Codex panes。
-- pane 名称依次使用 `label`、`title`、` git-repo branch`，最后回退到 `pane_id`；Git 信息只在标题渲染时通过 `git rev-parse` 读取，不轮询。
+- pane 名称依次使用 `label`、`title`、` git-repo  branch`、当前目录 basename，最后回退到 `pane_id`；Git 信息只在标题渲染时通过 `git rev-parse` 读取，不轮询。
 - workspace 只有一个 tab 时标题保持 `🔴 api | 🟡 tests`；多个 tab 时显示 `🔴 backend/api | 🟡 tests/unit | 🔵 docs/writer`。非 Codex pane 不显示。
 - 只有目标 workspace 聚焦时才写标题；同一 workspace 内未聚焦 tab/pane 的状态变化也会立即更新聚合标题。
 - `layout.updated`、focus 与 lifecycle replay 只标记 control dirty；bridge 在 `50ms` quiet window 或 `250ms` hard deadline 后统一读取一次 fresh snapshot，不信任 replay 排列顺序，也不做轮询。snapshot 开始前已接收的 backlog 会被该 snapshot 一次覆盖。
