@@ -2,7 +2,7 @@
 
 ## TL;DR
 
-bridge 使用 herdr 0.7.3 / protocol 16 的 Unix socket event API；标题聚合当前 tab 内所有 Codex pane，并把历史 replay burst 合并为一次 authoritative snapshot，不执行 `herdr agent list` 轮询。
+bridge 使用 herdr 0.7.3 / protocol 16 的 Unix socket event API；标题聚合当前 workspace 内所有 tab/pane 的 Codex 状态，并把历史 replay burst 合并为一次 authoritative snapshot，不执行 `herdr agent list` 轮询。
 
 ----------------------------------------
 
@@ -10,7 +10,7 @@ bridge 使用 herdr 0.7.3 / protocol 16 的 Unix socket event API；标题聚合
 
 - `herdr 0.7.3`，socket protocol `16`。
 - 本地 server 默认 socket 路径是 `~/.config/herdr/herdr.sock`；remote attach 使用远端环境提供的 `HERDR_SOCKET_PATH`。
-- 本轮代码已在 macOS 系统 Python 3.9 与当前 Python 3.14 完成标准库测试，并在本地 herdr 0.7.3 完成 snapshot + subscription ACK 的只读 live 验证；最新版尚未部署到 `nvidia`，remote live 状态仍需部署后验证。
+- 本轮 workspace 聚合代码已在 macOS 系统 Python 3.9 与当前 Python 3.14 完成标准库测试；当前 shell 不在 herdr managed pane，local/remote workspace live 状态仍需部署后验证。
 - Codex integration 是 `current (v6)`，入口为 `~/.codex/herdr-agent-state.sh`。
 - Codex integration 只在 `HERDR_ENV=1` 且存在 `HERDR_SOCKET_PATH`、`HERDR_PANE_ID` 时生效；不要在 herdr 外启动 Codex 后期待 herdr 状态事件。
 - fish 自动启动不依赖远端不存在的 `TERM_PROGRAM=ghostty`；现有 `fish_title` 保持不变。
@@ -49,7 +49,7 @@ foreground herdr client ── OSC title ──▶ Ghostty current tab
 
 - `scripts/herdr-ghostty-title-bridge/herdr-ghostty-title-bridge.py`：bridge 主程序，仅 Python 标准库。
 - `scripts/herdr-ghostty-title-bridge/test_bridge.py`：单元与 fake-socket MVP 测试。
-- `.config/fish/conf.d/herdr-ghostty-title-bridge.fish`：tab 聚合模式自动启动与 `herdr-title-restart` 命令。
+- `.config/fish/conf.d/herdr-ghostty-title-bridge.fish`：workspace 聚合模式自动启动与 `herdr-title-restart` 命令。
 - `install.conf.yaml`：将主程序链接到 `~/.local/bin/herdr-ghostty-title-bridge.py`。
 
 herdr、Codex、Ghostty 原始配置没有修改。`~/.config/fish` 已由 dots 管理，因此无需为该 conf.d 文件增加重复链接。
@@ -67,7 +67,7 @@ fish 配置只在以下条件全部满足时启动：
 
 bridge 断线后按 `0.5s → 1s → 2s ... → 30s` 自动重连。该 timer 仅用于 socket 故障恢复，不查询 agent 状态。
 
-这里有意不提供 LaunchAgent：tab 聚合依赖每个 managed pane 动态生成的 `HERDR_SOCKET_PATH`、`HERDR_PANE_ID`、`HERDR_TAB_ID` 与 `$fish_pid`，而用户级 `launchd` 进程没有这些 session 身份，容易订阅错误 tab。fish `conf.d` 才是正确的 per-session 启动入口；此前的 plist 备用方案不再保留。
+这里有意不提供 LaunchAgent：workspace 聚合依赖每个 managed pane 动态生成的 `HERDR_SOCKET_PATH`、`HERDR_PANE_ID`、`HERDR_TAB_ID` 与 `$fish_pid`，而用户级 `launchd` 进程没有这些 session 身份，容易订阅错误 workspace。fish `conf.d` 才是正确的 per-session 启动入口；此前的 plist 备用方案不再保留。
 
 ## 使用与快速重启
 
@@ -158,7 +158,7 @@ git -C $repo diff --check
 git -C $repo diff --cached --check
 ```
 
-fake server 的 tab 聚合测试会验证以下状态转换：
+fake server 的 workspace 聚合测试会验证以下状态转换：
 
 ```text
 🔴 api | 🟢 tests
@@ -167,6 +167,8 @@ fake server 的 tab 聚合测试会验证以下状态转换：
 🔴 api
 (empty title / clear)
 ```
+
+跨 tab 单元测试另行验证 `🔴 backend/api | 🟡 backend/tests | 🔵 docs/writer` 格式及非 Codex pane 过滤。
 
 ### 2. replay 性能接受测试
 
@@ -177,7 +179,7 @@ fake server 的 tab 聚合测试会验证以下状态转换：
 - 历史 reversed layout 不改变标题顺序；
 - ACK 前与 burst 后的 status event 都不会丢失，`unknown` 或 agent 切换会移除旧状态标题。
 
-对应测试为 `test_fake_socket_tab_stream_aggregates_and_updates_titles`；另一个 backlog 测试会让 replay 在 ACK 前等待超过 `250ms`，仍要求只有一次 fresh snapshot。
+对应测试为 `test_fake_socket_workspace_stream_aggregates_and_updates_titles`；另一个 backlog 测试会让 replay 在 ACK 前等待超过 `250ms`，仍要求只有一次 fresh snapshot。
 
 ### 3. 只测 OSC 格式
 
@@ -205,15 +207,15 @@ tail -f ~/Library/Logs/herdr-ghostty-title-bridge/*.log
 
 然后在该 herdr pane 中启动 Codex，观察 `working / blocked / done / idle`。这里的 `api snapshot` 是一次性人工诊断，不是 bridge 的轮询机制。
 
-## 多 tab 与 PID/session 隔离
+## workspace 多 tab/pane 与 PID/session 隔离
 
-- bridge 固定使用 `HERDR_TAB_ID` 聚合同一 tab 内所有 Codex panes。
-- pane 名称优先使用 `label`，其次使用 `title`，最后回退到 `pane_id`。
-- 标题格式为 `🔴 api | 🟡 tests | 🔵 docs`；非 Codex pane 不显示。
-- 只有目标 tab 聚焦时才更新标题；后台 tab 的状态变化不会覆盖当前标题。
+- bridge 用 `HERDR_TAB_ID` 和 shell PID 确认稳定 anchor，再聚合 anchor 所在 workspace 的所有 Codex panes。
+- pane 名称依次使用 `label`、`title`、` git-repo branch`，最后回退到 `pane_id`；Git 信息只在标题渲染时通过 `git rev-parse` 读取，不轮询。
+- workspace 只有一个 tab 时标题保持 `🔴 api | 🟡 tests`；多个 tab 时显示 `🔴 backend/api | 🟡 tests/unit | 🔵 docs/writer`。非 Codex pane 不显示。
+- 只有目标 workspace 聚焦时才写标题；同一 workspace 内未聚焦 tab/pane 的状态变化也会立即更新聚合标题。
 - `layout.updated`、focus 与 lifecycle replay 只标记 control dirty；bridge 在 `50ms` quiet window 或 `250ms` hard deadline 后统一读取一次 fresh snapshot，不信任 replay 排列顺序，也不做轮询。snapshot 开始前已接收的 backlog 会被该 snapshot 一次覆盖。
 - lock key 使用 `$fish_pid + HERDR_PANE_ID`。Ghostty 单一 app PID 可承载多个 tab，所以不能只用 Ghostty app PID 做隔离。
-- herdr public pane/tab id 在 restore/compact/move 后可能变化或被复用；bridge 建立 tab 订阅前用 fish PID 与两次 fresh snapshot 确认 anchor，再缓存稳定 `terminal_id`。运行期 reconcile 只按该 `terminal_id` 从 fresh snapshot 定位，不扫描 process info；pane 集合变化时才断开并重新订阅。
+- herdr public pane/tab/workspace id 在 restore/compact/move 后可能变化或被复用；bridge 建立 workspace 订阅前用 fish PID 与两次 fresh snapshot 确认 anchor，再缓存稳定 `terminal_id`。运行期 reconcile 只按该 `terminal_id` 从 fresh snapshot 定位，不扫描 process info；workspace 或 pane 集合变化时才断开并重新订阅。
 - 若多个 Ghostty tab attach 同一个 herdr server，herdr 只有一个 foreground attached client。需要严格的 tab 级独立状态时，每个 Ghostty tab 使用不同 named session：`herdr --session <name>`。
 
 ## 远程部署要求

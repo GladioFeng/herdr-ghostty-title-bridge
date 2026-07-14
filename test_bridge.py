@@ -97,7 +97,7 @@ class BridgeTests(unittest.TestCase):
             "remote Linux 不应把 bridge 日志写到 macOS 的 ~/Library/Logs",
         )
 
-    def test_fish_config_starts_tab_aggregation(self):
+    def test_fish_config_starts_workspace_aggregation(self):
         config = FISH_CONFIG.read_text(encoding="utf-8")
         self.assertIn("--tab-id", config)
         self.assertIn("HERDR_TAB_ID", config)
@@ -125,11 +125,12 @@ class BridgeTests(unittest.TestCase):
             expected,
         )
 
-    def test_tab_title_aggregates_codex_status_with_pane_labels(self):
+    def test_workspace_title_aggregates_tabs_and_panes(self):
         bridge = load_bridge()
         panes = [
             {
                 "pane_id": "w1:p1",
+                "workspace_id": "w1",
                 "tab_id": "w1:t1",
                 "label": "api",
                 "agent": "codex",
@@ -137,6 +138,7 @@ class BridgeTests(unittest.TestCase):
             },
             {
                 "pane_id": "w1:p2",
+                "workspace_id": "w1",
                 "tab_id": "w1:t1",
                 "label": "tests",
                 "agent": "codex",
@@ -144,6 +146,7 @@ class BridgeTests(unittest.TestCase):
             },
             {
                 "pane_id": "w1:p3",
+                "workspace_id": "w1",
                 "tab_id": "w1:t1",
                 "label": "docs",
                 "agent": "codex",
@@ -151,6 +154,7 @@ class BridgeTests(unittest.TestCase):
             },
             {
                 "pane_id": "w1:p4",
+                "workspace_id": "w1",
                 "tab_id": "w1:t1",
                 "label": "claude",
                 "agent": "claude",
@@ -158,6 +162,7 @@ class BridgeTests(unittest.TestCase):
             },
             {
                 "pane_id": "w1:p5",
+                "workspace_id": "w1",
                 "tab_id": "w1:t2",
                 "label": "other-tab",
                 "agent": "codex",
@@ -165,14 +170,19 @@ class BridgeTests(unittest.TestCase):
             },
         ]
         self.assertEqual(
-            bridge.format_tab_title(panes, "w1:t1"),
-            "🔴 api | 🟡 tests | 🔵 docs",
+            bridge.format_workspace_title(
+                panes,
+                {"w1:t1": "backend", "w1:t2": "docs"},
+            ),
+            "🔴 backend/api | 🟡 backend/tests | 🔵 backend/docs | "
+            "🟢 docs/other-tab",
         )
 
     def test_tab_title_is_cleared_when_last_codex_status_disappears(self):
         bridge = load_bridge()
         pane = {
             "pane_id": "w1:p1",
+            "workspace_id": "w1",
             "tab_id": "w1:t1",
             "label": "api",
             "agent": "codex",
@@ -180,12 +190,16 @@ class BridgeTests(unittest.TestCase):
         }
 
         sink = RecordingSink()
-        last_title = bridge.publish_tab_title(
-            {"w1:p1": pane}, ["w1:p1"], "w1:t1", sink, None
+        last_title = bridge.publish_workspace_title(
+            {"w1:p1": pane}, ["w1:p1"], {"w1:t1": "main"}, sink, None
         )
         pane["agent_status"] = "unknown"
-        last_title = bridge.publish_tab_title(
-            {"w1:p1": pane}, ["w1:p1"], "w1:t1", sink, last_title
+        last_title = bridge.publish_workspace_title(
+            {"w1:p1": pane},
+            ["w1:p1"],
+            {"w1:t1": "main"},
+            sink,
+            last_title,
         )
         self.assertEqual(last_title, "")
         self.assertEqual(sink.titles, ["🔴 api", ""])
@@ -194,6 +208,7 @@ class BridgeTests(unittest.TestCase):
         bridge = load_bridge()
         pane = {
             "pane_id": "w1:p1",
+            "workspace_id": "w1",
             "tab_id": "w1:t1",
             "label": "api",
             "agent": "codex",
@@ -204,8 +219,12 @@ class BridgeTests(unittest.TestCase):
             def set(self, _title):
                 return False
 
-        last_title = bridge.publish_tab_title(
-            {"w1:p1": pane}, ["w1:p1"], "w1:t1", RejectingSink(), None
+        last_title = bridge.publish_workspace_title(
+            {"w1:p1": pane},
+            ["w1:p1"],
+            {"w1:t1": "main"},
+            RejectingSink(),
+            None,
         )
         self.assertIsNone(
             last_title,
@@ -283,10 +302,10 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaises(bridge.BridgeError):
                 sink.set("bad response")
 
-    def test_tab_subscription_watches_every_pane_status(self):
+    def test_workspace_subscription_watches_status_and_lifecycle(self):
         bridge = load_bridge()
-        request = bridge.tab_subscription_request(
-            ["w1:p1", "w1:p2", "w1:p3"], "sub-tab"
+        request = bridge.workspace_subscription_request(
+            ["w1:p1", "w1:p2", "w1:p3"], "sub-workspace"
         )
         subscriptions = request["params"]["subscriptions"]
         for pane_id in ("w1:p1", "w1:p2", "w1:p3"):
@@ -294,11 +313,18 @@ class BridgeTests(unittest.TestCase):
                 {"type": "pane.agent_status_changed", "pane_id": pane_id},
                 subscriptions,
             )
-        self.assertIn({"type": "tab.focused"}, subscriptions)
+        self.assertIn({"type": "workspace.focused"}, subscriptions)
         self.assertIn({"type": "layout.updated"}, subscriptions)
-        self.assertNotIn({"type": "pane.created"}, subscriptions)
-        self.assertNotIn({"type": "pane.closed"}, subscriptions)
-        self.assertNotIn({"type": "pane.moved"}, subscriptions)
+        for event_type in (
+            "pane.created",
+            "pane.closed",
+            "pane.moved",
+            "tab.created",
+            "tab.closed",
+            "tab.renamed",
+            "tab.moved",
+        ):
+            self.assertIn({"type": event_type}, subscriptions)
 
     def test_osc_title_strips_control_characters(self):
         bridge = load_bridge()
@@ -529,6 +555,42 @@ class BridgeTests(unittest.TestCase):
             (repo / ".git").mkdir()
             self.assertEqual(bridge.project_name(nested), "sample-repo")
 
+    def test_pane_name_prefers_label_title_then_git_context(self):
+        bridge = load_bridge()
+        with mock.patch.object(
+            bridge.subprocess,
+            "run",
+            side_effect=[
+                mock.Mock(
+                    returncode=0,
+                    stdout="/tmp/sample-repo\nfeature/title\n",
+                ),
+                mock.Mock(returncode=128, stdout=""),
+            ],
+        ) as git_run:
+            self.assertEqual(
+                [
+                    bridge.pane_display_name(
+                        {
+                            "label": "api",
+                            "title": "ignored",
+                            "foreground_cwd": "/tmp/sample-repo",
+                        }
+                    ),
+                    bridge.pane_display_name(
+                        {"title": "tests", "foreground_cwd": "/tmp/sample-repo"}
+                    ),
+                    bridge.pane_display_name(
+                        {"pane_id": "w1:p1", "foreground_cwd": "/tmp/sample-repo"}
+                    ),
+                    bridge.pane_display_name(
+                        {"pane_id": "w1:p2", "cwd": "/tmp/not-a-repo"}
+                    ),
+                ],
+                ["api", "tests", " sample-repo feature/title", "w1:p2"],
+            )
+            self.assertEqual(git_run.call_count, 2)
+
     def test_linux_lock_directory_uses_xdg_runtime_directory(self):
         bridge = load_bridge()
         self.assertEqual(
@@ -643,21 +705,23 @@ class BridgeTests(unittest.TestCase):
                     {
                         "pane_id": "w1:p1",
                         "terminal_id": "term-wrong",
+                        "workspace_id": "w1",
                         "tab_id": "w1:t1",
                         "label": "wrong",
                         "agent": "codex",
                         "agent_status": "blocked",
                     },
                     {
-                        "pane_id": "w1:p2",
+                        "pane_id": "w2:p1",
                         "terminal_id": "term-actual",
-                        "tab_id": "w1:t2",
+                        "workspace_id": "w2",
+                        "tab_id": "w2:t1",
                         "label": "actual",
                         "agent": "codex",
                         "agent_status": "working",
                     },
                 ]
-                shell_pids = {"w1:p1": 1111, "w1:p2": 8765}
+                shell_pids = {"w1:p1": 1111, "w2:p1": 8765}
                 with listener:
                     connection, _ = listener.accept()
                     with connection, connection.makefile("rb") as reader:
@@ -670,7 +734,8 @@ class BridgeTests(unittest.TestCase):
                                 "snapshot": {
                                     "version": "0.7.3",
                                     "protocol": 16,
-                                    "focused_tab_id": "w1:t2",
+                                    "focused_workspace_id": "w2",
+                                    "focused_tab_id": "w2:t1",
                                     "panes": snapshot_panes,
                                     "tabs": [],
                                     "layouts": [],
@@ -703,7 +768,8 @@ class BridgeTests(unittest.TestCase):
                                     "snapshot": {
                                         "version": "0.7.3",
                                         "protocol": 16,
-                                        "focused_tab_id": "w1:t2",
+                                        "focused_workspace_id": "w2",
+                                        "focused_tab_id": "w2:t1",
                                         "panes": snapshot_panes,
                                         "tabs": [],
                                         "layouts": [],
@@ -732,7 +798,7 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(ready.wait(2), "fake herdr socket 未就绪")
             sink = RecordingSink()
             with self.assertRaises(bridge.BridgeError):
-                bridge.run_tab_subscription(
+                bridge.run_workspace_subscription(
                     socket_path,
                     "w1:t1",
                     sink,
@@ -755,7 +821,7 @@ class BridgeTests(unittest.TestCase):
             ],
         )
         self.assertIn(
-            {"type": "pane.agent_status_changed", "pane_id": "w1:p2"},
+            {"type": "pane.agent_status_changed", "pane_id": "w2:p1"},
             subscriptions,
         )
         self.assertNotIn(
@@ -767,11 +833,13 @@ class BridgeTests(unittest.TestCase):
     def test_live_tab_compaction_uses_cached_terminal_id_without_process_rpc(self):
         bridge = load_bridge()
         initial = {
+            "focused_workspace_id": "w1",
             "focused_tab_id": "w1:t1",
             "panes": [
                 {
                     "pane_id": "w1:p1",
                     "terminal_id": "term-api",
+                    "workspace_id": "w1",
                     "tab_id": "w1:t1",
                     "label": "api",
                     "agent": "codex",
@@ -781,11 +849,13 @@ class BridgeTests(unittest.TestCase):
             "layouts": [],
         }
         compacted = {
+            "focused_workspace_id": "w1",
             "focused_tab_id": "w1:t2",
             "panes": [
                 {
                     "pane_id": "w1:p1",
                     "terminal_id": "term-api",
+                    "workspace_id": "w1",
                     "tab_id": "w1:t2",
                     "label": "api-renamed",
                     "agent": "codex",
@@ -847,7 +917,7 @@ class BridgeTests(unittest.TestCase):
             bridge, "one_shot_request"
         ) as process_rpc:
             with self.assertRaises(bridge.BridgeError) as caught:
-                bridge.run_tab_subscription(
+                bridge.run_workspace_subscription(
                     Path("/tmp/fake-herdr.sock"),
                     "w1:t1",
                     sink,
@@ -861,13 +931,15 @@ class BridgeTests(unittest.TestCase):
         process_rpc.assert_not_called()
         self.assertEqual(sink.titles, ["🟡 api", "🟡 api-renamed"])
 
-    def test_focus_away_gates_status_before_debounced_reconcile(self):
+    def test_workspace_focus_away_gates_status_before_reconcile(self):
         bridge = load_bridge()
         initial = {
+            "focused_workspace_id": "w1",
             "focused_tab_id": "w1:t1",
             "panes": [
                 {
                     "pane_id": "w1:p1",
+                    "workspace_id": "w1",
                     "tab_id": "w1:t1",
                     "label": "api",
                     "agent": "codex",
@@ -877,7 +949,8 @@ class BridgeTests(unittest.TestCase):
             "layouts": [],
         }
         focused_elsewhere = dict(initial)
-        focused_elsewhere["focused_tab_id"] = "w1:t2"
+        focused_elsewhere["focused_workspace_id"] = "w2"
+        focused_elsewhere["focused_tab_id"] = "w2:t1"
 
         class FakeClient:
             socket = None
@@ -901,8 +974,8 @@ class BridgeTests(unittest.TestCase):
                     "result": {"type": "events_subscribed"},
                 }
                 yield {
-                    "event": "tab_focused",
-                    "data": {"tab_id": "w1:t2", "workspace_id": "w1"},
+                    "event": "workspace_focused",
+                    "data": {"workspace_id": "w2"},
                 }
                 yield {
                     "event": "pane_agent_status_changed",
@@ -920,7 +993,7 @@ class BridgeTests(unittest.TestCase):
             bridge, "snapshot", side_effect=[initial, focused_elsewhere]
         ), mock.patch.object(bridge, "JsonLineSocket", FakeClient):
             with self.assertRaises(bridge.BridgeError):
-                bridge.run_tab_subscription(
+                bridge.run_workspace_subscription(
                     Path("/tmp/fake-herdr.sock"),
                     "w1:t1",
                     sink,
@@ -929,16 +1002,18 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(
             sink.titles,
             ["🟢 api"],
-            "focus-away 后的 status 不得在 reconcile 前覆盖前台 tab 标题",
+            "workspace focus-away 后的 status 不得覆盖前台标题",
         )
 
     def test_pre_ack_replay_backlog_is_covered_by_one_fresh_snapshot(self):
         bridge = load_bridge()
         initial = {
+            "focused_workspace_id": "w1",
             "focused_tab_id": "w1:t1",
             "panes": [
                 {
                     "pane_id": "w1:p1",
+                    "workspace_id": "w1",
                     "tab_id": "w1:t1",
                     "label": "api",
                     "agent": "codex",
@@ -991,7 +1066,7 @@ class BridgeTests(unittest.TestCase):
             bridge, "snapshot", return_value=initial
         ) as snapshots, mock.patch.object(bridge, "JsonLineSocket", FakeClient):
             with self.assertRaises(bridge.BridgeError):
-                bridge.run_tab_subscription(
+                bridge.run_workspace_subscription(
                     Path("/tmp/fake-herdr.sock"),
                     "w1:t1",
                     RecordingSink(),
@@ -1140,15 +1215,17 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(identity.terminal_id, "term-target")
         self.assertEqual(identity.pane["tab_id"], "w1:t1")
 
-    def test_tab_view_follows_anchor_terminal_id_after_tab_id_compaction(self):
+    def test_workspace_view_follows_anchor_after_tab_id_compaction(self):
         bridge = load_bridge()
         compacted = {
-            "focused_tab_id": "w1:t1",
+            "focused_workspace_id": "w2",
+            "focused_tab_id": "w2:t1",
             "panes": [
                 {
-                    "pane_id": "w1:p1",
+                    "pane_id": "w2:p1",
                     "terminal_id": "term-other",
-                    "tab_id": "w1:t1",
+                    "workspace_id": "w2",
+                    "tab_id": "w2:t1",
                     "label": "wrong",
                     "agent": "codex",
                     "agent_status": "blocked",
@@ -1156,22 +1233,24 @@ class BridgeTests(unittest.TestCase):
                 {
                     "pane_id": "w1:p2",
                     "terminal_id": "term-anchor",
+                    "workspace_id": "w1",
                     "tab_id": "w1:t2",
                     "label": "api",
                     "agent": "codex",
                     "agent_status": "working",
                 },
             ],
+            "tabs": [],
             "layouts": [],
         }
 
-        view = bridge.tab_view_from_snapshot(
+        view = bridge.workspace_view_from_snapshot(
             compacted,
             "w1:t1",
             anchor_terminal_id="term-anchor",
         )
 
-        self.assertEqual(view.tab_id, "w1:t2")
+        self.assertEqual(view.workspace_id, "w1")
         self.assertEqual(set(view.panes), {"w1:p2"})
         self.assertFalse(view.active)
 
@@ -1198,7 +1277,7 @@ class BridgeTests(unittest.TestCase):
             raise KeyboardInterrupt
 
         with mock.patch.object(
-            bridge, "run_tab_subscription", fake_subscription
+            bridge, "run_workspace_subscription", fake_subscription
         ), mock.patch.object(
             bridge.time, "sleep", sleeps.append
         ), mock.patch.object(
@@ -1248,7 +1327,7 @@ class BridgeTests(unittest.TestCase):
             raise KeyboardInterrupt
 
         with mock.patch.object(
-            bridge, "run_tab_subscription", fake_subscription
+            bridge, "run_workspace_subscription", fake_subscription
         ), mock.patch.object(
             bridge.time, "sleep", sleeps.append
         ), mock.patch.object(
@@ -1278,7 +1357,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(sleeps, [1.0, 1.0])
 
-    def test_fake_socket_tab_stream_aggregates_and_updates_titles(self):
+    def test_fake_socket_workspace_stream_aggregates_and_updates_titles(self):
         bridge = load_bridge()
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1303,10 +1382,12 @@ class BridgeTests(unittest.TestCase):
                                 "snapshot": {
                                     "version": "0.7.3",
                                     "protocol": 16,
+                                    "focused_workspace_id": "w1",
                                     "focused_tab_id": "w1:t1",
                                     "panes": [
                                         {
                                             "pane_id": "w1:p1",
+                                            "workspace_id": "w1",
                                             "tab_id": "w1:t1",
                                             "label": "api",
                                             "agent": "codex",
@@ -1314,6 +1395,7 @@ class BridgeTests(unittest.TestCase):
                                         },
                                         {
                                             "pane_id": "w1:p2",
+                                            "workspace_id": "w1",
                                             "tab_id": "w1:t1",
                                             "label": "tests",
                                             "agent": "codex",
@@ -1483,7 +1565,7 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(ready.wait(2), "fake herdr socket 未就绪")
             sink = RecordingSink()
             with self.assertRaises(bridge.BridgeError):
-                bridge.run_tab_subscription(
+                bridge.run_workspace_subscription(
                     socket_path,
                     "w1:t1",
                     sink,

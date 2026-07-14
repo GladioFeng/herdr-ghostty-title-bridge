@@ -3,7 +3,7 @@
 # 将 herdr 中 Codex agent 的事件状态同步到 Ghostty 当前 tab 标题。
 #
 # 代码逻辑：
-# 1. 安全校验并连接 herdr Unix socket，用 session.snapshot 初始化目标 tab。
+# 1. 安全校验并连接 herdr Unix socket，用 session.snapshot 初始化目标 workspace。
 # 2. 由单 reader 订阅事件；status 立即处理，历史 control replay 合并后再 snapshot。
 # 3. 通过安全 OSC 或 herdr client API 更新标题，断线后按稳定时长退避重连。
 #
@@ -11,7 +11,7 @@
 # - herdr Unix socket；managed pane 模式还需要 HERDR_PANE_ID、HERDR_TAB_ID。
 #
 # 预期输出：
-# - Ghostty tab 标题显示当前 tab 各 Codex pane 的状态与名称。
+# - Ghostty tab 标题显示当前 workspace 各 Codex pane 的状态与名称。
 
 """Event-driven bridge between herdr agent state and a Ghostty tab title."""
 
@@ -29,6 +29,7 @@ import queue
 import re
 import socket
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -88,22 +89,22 @@ class AnchorIdentity:
         self.snapshot = snapshot_result
 
 
-class TabView:
-    """一次 authoritative snapshot 中目标 tab 的完整运行视图。"""
+class WorkspaceView:
+    """一次 authoritative snapshot 中目标 workspace 的完整运行视图。"""
 
     def __init__(
         self,
-        tab_id: str,
+        workspace_id: str,
         panes: dict[str, dict[str, Any]],
         order: list[str],
+        tab_labels: dict[str, str],
         active: bool,
-        workspace_id: Optional[str],
     ):
-        self.tab_id = tab_id
+        self.workspace_id = workspace_id
         self.panes = panes
         self.order = order
+        self.tab_labels = tab_labels
         self.active = active
-        self.workspace_id = workspace_id
 
 
 def sanitize_title(value: str, limit: int = 200) -> str:
@@ -142,10 +143,10 @@ def project_name(cwd: Optional[Union[str, os.PathLike]]) -> str:
     return path.name or str(path)
 
 
-def tab_subscription_request(
+def workspace_subscription_request(
     pane_ids: list[str], request_id: str
 ) -> dict[str, Any]:
-    """订阅一个 tab 当前所有 pane 的 agent status 与 topology/focus 事件。"""
+    """订阅一个 workspace 当前所有 pane 的 status 与 lifecycle 事件。"""
     subscriptions = [
         {"type": "pane.agent_status_changed", "pane_id": pane_id}
         for pane_id in pane_ids
@@ -153,7 +154,13 @@ def tab_subscription_request(
     subscriptions.extend(
         [
             {"type": "pane.agent_detected"},
-            {"type": "tab.focused"},
+            {"type": "pane.created"},
+            {"type": "pane.closed"},
+            {"type": "pane.moved"},
+            {"type": "tab.created"},
+            {"type": "tab.closed"},
+            {"type": "tab.renamed"},
+            {"type": "tab.moved"},
             {"type": "workspace.focused"},
             {"type": "layout.updated"},
         ]
@@ -561,6 +568,25 @@ def pane_is_codex(pane: dict[str, Any]) -> bool:
     return False
 
 
+def git_repo_branch(cwd: str) -> Optional[str]:
+    """返回 ` repo branch`；不在 Git repo 或查询失败时返回 None。"""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(Path(cwd).expanduser()), "rev-parse",
+             "--show-toplevel", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
+        root, branch, *_ = result.stdout.splitlines()
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    repo = Path(root).name or root
+    return sanitize_title(f" {repo} {branch}", limit=32) or None
+
+
 def pane_display_name(pane: dict[str, Any]) -> str:
     """返回适合紧凑 tab title 的 pane 名称。"""
     for key in ("label", "title"):
@@ -569,21 +595,35 @@ def pane_display_name(pane: dict[str, Any]) -> str:
             cleaned = sanitize_title(value, limit=32)
             if cleaned:
                 return cleaned
+    for key in ("foreground_cwd", "cwd"):
+        value = pane.get(key)
+        if isinstance(value, str):
+            repo = git_repo_branch(value)
+            if repo:
+                return repo
     pane_id = pane.get("pane_id")
     return sanitize_title(pane_id, limit=32) if isinstance(pane_id, str) else "pane"
 
 
-def format_tab_title(panes: list[dict[str, Any]], tab_id: str) -> str:
-    """格式化当前 tab 内所有 Codex pane：`🔴 api | 🟡 tests`。"""
+def format_workspace_title(
+    panes: list[dict[str, Any]], tab_labels: dict[str, str]
+) -> str:
+    """格式化 workspace 内所有 Codex pane；多 tab 时显示 `tab/pane`。"""
     items: list[str] = []
+    show_tab = len(tab_labels) > 1
     for pane in panes:
         status = pane.get("agent_status")
-        if pane.get("tab_id") != tab_id or status not in STATUSES:
+        if status not in STATUSES:
             continue
         if not pane_is_codex(pane):
             continue
         icon, _ = STATUSES[status]
-        items.append(f"{icon} {pane_display_name(pane)}")
+        name = pane_display_name(pane)
+        tab_id = pane.get("tab_id")
+        if show_tab and isinstance(tab_id, str):
+            tab_label = sanitize_title(tab_labels.get(tab_id, tab_id), limit=32)
+            name = f"{tab_label}/{name}"
+        items.append(f"{icon} {name}")
     return sanitize_title(" | ".join(items))
 
 
@@ -703,31 +743,30 @@ def tab_pane_order(initial: dict[str, Any], tab_id: str) -> list[str]:
 
 
 def ordered_cached_panes(
-    panes: dict[str, dict[str, Any]], order: list[str], tab_id: str
+    panes: dict[str, dict[str, Any]], order: list[str]
 ) -> list[dict[str, Any]]:
     result = [panes[pane_id] for pane_id in order if pane_id in panes]
     result.extend(
         pane
         for pane_id, pane in panes.items()
-        if pane_id not in order and pane.get("tab_id") == tab_id
+        if pane_id not in order
     )
     return result
 
 
-def tab_view_from_snapshot(
+def workspace_view_from_snapshot(
     result: dict[str, Any],
     requested_tab_id: str,
     *,
     anchor_terminal_id: Optional[str] = None,
-) -> TabView:
-    """只信 fresh snapshot，并用稳定 terminal_id 解析 compact 后的 tab。"""
-    tab_id = requested_tab_id
-    anchor: Optional[dict[str, Any]] = None
+) -> WorkspaceView:
+    """只信 fresh snapshot，并用稳定 terminal_id 解析目标 workspace。"""
+    snapshot_panes = panes_from_snapshot(result)
     if anchor_terminal_id:
         anchor = next(
             (
                 pane
-                for pane in panes_from_snapshot(result)
+                for pane in snapshot_panes
                 if pane.get("terminal_id") == anchor_terminal_id
             ),
             None,
@@ -736,16 +775,26 @@ def tab_view_from_snapshot(
             raise TargetMoved(
                 f"snapshot 中没有 anchor terminal {anchor_terminal_id}"
             )
-        actual_tab_id = anchor.get("tab_id")
-        if not isinstance(actual_tab_id, str):
-            raise BridgeError("anchor terminal 缺少 tab_id")
-        tab_id = actual_tab_id
+    else:
+        anchor = next(
+            (
+                pane
+                for pane in snapshot_panes
+                if pane.get("tab_id") == requested_tab_id
+            ),
+            None,
+        )
+        if anchor is None:
+            raise BridgeError(f"snapshot 中没有 tab {requested_tab_id} 的 panes")
 
+    workspace_id = anchor.get("workspace_id")
+    if not isinstance(workspace_id, str):
+        raise BridgeError("anchor terminal 缺少 workspace_id")
     target_panes = [
-        pane for pane in panes_from_snapshot(result) if pane.get("tab_id") == tab_id
+        pane for pane in snapshot_panes if pane.get("workspace_id") == workspace_id
     ]
     if not target_panes:
-        raise BridgeError(f"snapshot 中没有 tab {tab_id} 的 panes")
+        raise BridgeError(f"snapshot 中没有 workspace {workspace_id} 的 panes")
 
     panes = {
         pane_id: dict(pane)
@@ -753,28 +802,53 @@ def tab_view_from_snapshot(
         if isinstance((pane_id := pane.get("pane_id")), str)
     }
     if not panes:
-        raise BridgeError(f"snapshot 中 tab {tab_id} 没有有效 pane_id")
-    workspace_id = (
-        anchor.get("workspace_id") if anchor is not None else None
-    ) or target_panes[0].get("workspace_id")
-    return TabView(
-        tab_id=tab_id,
+        raise BridgeError(f"snapshot 中 workspace {workspace_id} 没有有效 pane_id")
+
+    tabs = [
+        tab
+        for tab in result.get("tabs", [])
+        if isinstance(tab, dict)
+        and tab.get("workspace_id") == workspace_id
+        and isinstance(tab.get("tab_id"), str)
+    ]
+    tab_ids = [tab["tab_id"] for tab in tabs]
+    tab_labels = {
+        tab["tab_id"]: tab.get("label") or tab["tab_id"] for tab in tabs
+    }
+    for pane in target_panes:
+        tab_id = pane.get("tab_id")
+        if isinstance(tab_id, str) and tab_id not in tab_ids:
+            tab_ids.append(tab_id)
+            tab_labels[tab_id] = tab_id
+
+    focused_workspace_id = result.get("focused_workspace_id")
+    active = (
+        focused_workspace_id == workspace_id
+        if isinstance(focused_workspace_id, str)
+        else result.get("focused_tab_id") in tab_ids
+    )
+    return WorkspaceView(
+        workspace_id=workspace_id,
         panes=panes,
-        order=tab_pane_order(result, tab_id),
-        active=result.get("focused_tab_id") == tab_id,
-        workspace_id=workspace_id if isinstance(workspace_id, str) else None,
+        order=[
+            pane_id
+            for tab_id in tab_ids
+            for pane_id in tab_pane_order(result, tab_id)
+        ],
+        tab_labels=tab_labels,
+        active=active,
     )
 
 
-def publish_tab_title(
+def publish_workspace_title(
     panes: dict[str, dict[str, Any]],
     order: list[str],
-    tab_id: str,
+    tab_labels: dict[str, str],
     sink: TitleSink,
     last_title: Optional[str],
 ) -> str:
     """发布变化后的聚合标题；空字符串用于清除已经失效的状态。"""
-    title = format_tab_title(ordered_cached_panes(panes, order, tab_id), tab_id)
+    title = format_workspace_title(ordered_cached_panes(panes, order), tab_labels)
     if title != last_title:
         if title:
             delivered = sink.set(title)
@@ -785,16 +859,16 @@ def publish_tab_title(
     return title
 
 
-def run_tab_subscription(
+def run_workspace_subscription(
     socket_path: Path,
-    tab_id: str,
+    anchor_tab_id: str,
     sink: TitleSink,
     anchor_pane_id: Optional[str] = None,
     terminal_pid: Optional[str] = None,
     *,
     on_subscribed: Optional[Callable[[], None]] = None,
 ) -> None:
-    """聚合目标 tab；status 立即处理，replay/control burst 合并后再 snapshot。"""
+    """聚合目标 workspace；status 立即处理，control burst 合并后 snapshot。"""
     initial = snapshot(socket_path)
     anchor_terminal_id: Optional[str] = None
     current_snapshot = initial
@@ -805,54 +879,53 @@ def run_tab_subscription(
         anchor_terminal_id = identity.terminal_id
         current_snapshot = identity.snapshot
 
-    view = tab_view_from_snapshot(
+    view = workspace_view_from_snapshot(
         current_snapshot,
-        tab_id,
+        anchor_tab_id,
         anchor_terminal_id=anchor_terminal_id,
     )
-    if view.tab_id != tab_id:
-        LOG.info("tab id 已变化：%s -> %s", tab_id, view.tab_id)
-    tab_id = view.tab_id
+    workspace_id = view.workspace_id
     panes = view.panes
     order = view.order
+    tab_labels = view.tab_labels
     active = view.active
-    target_workspace_id = view.workspace_id
     subscribed_pane_ids = frozenset(panes)
     last_title: Optional[str] = None
 
     def render() -> None:
         nonlocal last_title
-        last_title = publish_tab_title(panes, order, tab_id, sink, last_title)
+        last_title = publish_workspace_title(
+            panes, order, tab_labels, sink, last_title
+        )
 
     if active:
         render()
 
     def reconcile() -> float:
         """把一个 control burst 折叠成一次 authoritative snapshot。"""
-        nonlocal tab_id, panes, order, active, target_workspace_id
+        nonlocal panes, order, tab_labels, active
         snapshot_started_at = time.monotonic()
         current = snapshot(socket_path)
-        refreshed = tab_view_from_snapshot(
+        refreshed = workspace_view_from_snapshot(
             current,
-            tab_id,
+            anchor_tab_id,
             anchor_terminal_id=anchor_terminal_id,
         )
+        if refreshed.workspace_id != workspace_id:
+            raise TargetMoved("anchor workspace changed; resubscribe required")
         if frozenset(refreshed.panes) != subscribed_pane_ids:
-            raise TargetMoved("tab pane topology changed; resubscribe required")
-        if refreshed.tab_id != tab_id:
-            LOG.info("tab id 已变化：%s -> %s", tab_id, refreshed.tab_id)
-        tab_id = refreshed.tab_id
+            raise TargetMoved("workspace pane topology changed; resubscribe required")
         panes = refreshed.panes
         order = refreshed.order
+        tab_labels = refreshed.tab_labels
         active = refreshed.active
-        target_workspace_id = refreshed.workspace_id
         if active:
             render()
         return snapshot_started_at
 
-    sub_id = request_id("subscribe-tab")
+    sub_id = request_id("subscribe-workspace")
     with JsonLineSocket(socket_path) as client:
-        client.send(tab_subscription_request(list(panes), sub_id))
+        client.send(workspace_subscription_request(list(panes), sub_id))
         if client.socket is not None:
             client.socket.settimeout(None)
         event_reader = SocketEventReader(client)
@@ -880,8 +953,14 @@ def run_tab_subscription(
                 "pane_moved",
                 "pane.agent_detected",
                 "pane_agent_detected",
-                "tab.focused",
-                "tab_focused",
+                "tab.created",
+                "tab_created",
+                "tab.closed",
+                "tab_closed",
+                "tab.renamed",
+                "tab_renamed",
+                "tab.moved",
+                "tab_moved",
                 "workspace.focused",
                 "workspace_focused",
                 "layout.updated",
@@ -926,15 +1005,11 @@ def run_tab_subscription(
 
                 name = event_name(message)
                 data = event_data(message)
-                if name in {"tab.focused", "tab_focused"}:
-                    focused_tab_id = data.get("tab_id")
-                    if isinstance(focused_tab_id, str) and focused_tab_id != tab_id:
-                        active = False
-                elif name in {"workspace.focused", "workspace_focused"}:
+                if name in {"workspace.focused", "workspace_focused"}:
                     focused_workspace_id = data.get("workspace_id")
                     if (
                         isinstance(focused_workspace_id, str)
-                        and focused_workspace_id != target_workspace_id
+                        and focused_workspace_id != workspace_id
                     ):
                         active = False
 
@@ -1057,7 +1132,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--pane-id", default=os.environ.get("HERDR_PANE_ID"), help="目标 herdr pane id"
     )
     parser.add_argument(
-        "--tab-id", default=os.environ.get("HERDR_TAB_ID"), help="目标 herdr tab id"
+        "--tab-id",
+        default=os.environ.get("HERDR_TAB_ID"),
+        help="用于定位 workspace 的 anchor herdr tab id",
     )
     parser.add_argument(
         "--transport",
@@ -1098,7 +1175,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     socket_path = resolve_socket_path(args.socket)
     if not args.tab_id and not args.test_title:
-        raise BridgeError("需要 --tab-id 或 HERDR_TAB_ID")
+        raise BridgeError("需要 anchor --tab-id 或 HERDR_TAB_ID")
     lock = acquire_instance_lock(args.terminal_pid, args.pane_id)
     sink = make_sink(args, socket_path)
     try:
@@ -1118,12 +1195,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             subscribed_at = None
             try:
                 LOG.info(
-                    "连接 %s（tab=%s, pane=%s）",
+                    "连接 %s（anchor-tab=%s, pane=%s）",
                     socket_path,
                     args.tab_id,
                     args.pane_id,
                 )
-                run_tab_subscription(
+                run_workspace_subscription(
                     socket_path,
                     args.tab_id,
                     sink,
