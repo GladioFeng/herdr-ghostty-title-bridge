@@ -50,7 +50,7 @@ foreground herdr client ── OSC title ──▶ Ghostty current tab
 - `scripts/herdr-ghostty-title-bridge/herdr-ghostty-title-bridge.py`：bridge 主程序，仅 Python 标准库。
 - `scripts/herdr-ghostty-title-bridge/test_bridge.py`：单元与 fake-socket MVP 测试。
 - `.config/fish/conf.d/herdr-ghostty-title-bridge.fish`：workspace 聚合模式自动启动与 `herdr-title-restart` 命令。
-- `install.conf.yaml`：将主程序链接到 `~/.local/bin/herdr-ghostty-title-bridge.py`。
+- `home/dot_local/bin/symlink_herdr-ghostty-title-bridge.py.tmpl`：由 chezmoi 将主程序链接到 `~/.local/bin/herdr-ghostty-title-bridge.py`。
 
 herdr、Codex、Ghostty 原始配置没有修改。`~/.config/fish` 已由 dots 管理，因此无需为该 conf.d 文件增加重复链接。
 
@@ -229,7 +229,7 @@ nvidia 运行时需要具备以下文件：
 ~/.config/fish/conf.d/herdr-ghostty-title-bridge.fish
 ```
 
-测试和 README 保留在远端 dots checkout 的 `scripts/herdr-ghostty-title-bridge/`。更新仓库后让 Dotbot 链接主程序，或手动确认 `~/.local/bin/herdr-ghostty-title-bridge.py` 指向仓库版本。不要在未 review 的情况下运行会清理 home 的完整安装流程。
+测试和 README 保留在远端 dots checkout 的 `scripts/herdr-ghostty-title-bridge/`。更新仓库后运行 `chezmoi apply`，或手动确认 `~/.local/bin/herdr-ghostty-title-bridge.py` 指向仓库版本。应用前先运行 `chezmoi --no-pager apply --dry-run --verbose`。
 
 两种远程入口的启动、`source` 与快速重启命令见“使用与快速重启”。
 
@@ -251,11 +251,11 @@ remote server 通常没有 `TERM_PROGRAM=ghostty`；fish 配置因此以 `HERDR_
 git -C ~/code/dots status --short
 git -C ~/code/dots diff -- \
     .config/fish/conf.d/herdr-ghostty-title-bridge.fish \
-    install.conf.yaml \
+    home/dot_local/bin/symlink_herdr-ghostty-title-bridge.py.tmpl \
     scripts/herdr-ghostty-title-bridge
 git -C ~/code/dots diff --cached -- \
     .config/fish/conf.d/herdr-ghostty-title-bridge.fish \
-    install.conf.yaml \
+    home/dot_local/bin/symlink_herdr-ghostty-title-bridge.py.tmpl \
     scripts/herdr-ghostty-title-bridge
 ```
 

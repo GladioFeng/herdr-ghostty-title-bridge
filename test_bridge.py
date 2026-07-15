@@ -35,7 +35,10 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 SCRIPT = HERE / "herdr-ghostty-title-bridge.py"
 FISH_CONFIG = REPO_ROOT / ".config/fish/conf.d/herdr-ghostty-title-bridge.fish"
-INSTALL_CONFIG = REPO_ROOT / "install.conf.yaml"
+CHEZMOI_LINK = (
+    REPO_ROOT
+    / "home/dot_local/bin/symlink_herdr-ghostty-title-bridge.py.tmpl"
+)
 
 
 def load_bridge():
@@ -59,13 +62,12 @@ class RecordingSink:
 
 
 class BridgeTests(unittest.TestCase):
-    def test_dotbot_link_matches_fish_executable(self):
-        install_config = INSTALL_CONFIG.read_text(encoding="utf-8")
+    def test_chezmoi_link_matches_fish_executable(self):
+        link_config = CHEZMOI_LINK.read_text(encoding="utf-8")
         fish_config = FISH_CONFIG.read_text(encoding="utf-8")
         self.assertIn(
-            "~/.local/bin/herdr-ghostty-title-bridge.py: "
             "scripts/herdr-ghostty-title-bridge/herdr-ghostty-title-bridge.py",
-            install_config,
+            link_config,
         )
         self.assertIn(
             '$HOME/.local/bin/herdr-ghostty-title-bridge.py',
