@@ -4,7 +4,7 @@
 
 bridge 使用 herdr 0.7.3 / protocol 16 的 Unix socket event API；标题聚合当前 workspace 内所有 tab/pane 的 Codex 状态，并把历史 replay burst 合并为一次 authoritative snapshot，不执行 `herdr agent list` 轮询。
 
-----------------------------------------
+---
 
 ## 验证基线
 
@@ -221,6 +221,16 @@ tail -f ~/Library/Logs/herdr-ghostty-title-bridge/*.log
 ## 远程部署要求
 
 使用 `herdr --remote` 或 SSH 后直接运行远端 herdr 时，server、pane、Codex integration 与 socket 都位于远端主机。因此 bridge 主程序和 fish conf 也必须安装在远端；只安装 Mac 本地文件不会生效。
+
+Linux 远端的 bridge 要求 herdr socket 父目录权限为 `700`。首次部署时在远端运行：
+
+```fish
+mkdir -p ~/.config/herdr/sessions
+chmod 700 ~/.config/herdr ~/.config/herdr/sessions
+setfacl -d -m u::rwx,g::---,m::---,o::--- ~/.config/herdr/sessions
+```
+
+最后一条命令让以后新建的 named session 自动继承 `700`；已有 session 还需运行 `chmod 700 ~/.config/herdr/sessions/<name>`。
 
 nvidia 运行时需要具备以下文件：
 
