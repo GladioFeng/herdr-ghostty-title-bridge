@@ -108,6 +108,7 @@ class BridgeTests(unittest.TestCase):
     def test_fish_config_exposes_safe_restart_command(self):
         config = FISH_CONFIG.read_text(encoding="utf-8")
         self.assertIn("function herdr-title-restart", config)
+        self.assertIn("--check-socket", config)
         self.assertIn('command ps -p "$old_pid" -o command=', config)
         self.assertIn(
             'source "$HOME/.config/fish/conf.d/herdr-ghostty-title-bridge.fish"',
@@ -1358,6 +1359,22 @@ class BridgeTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual(sleeps, [1.0, 1.0])
+
+    def test_check_socket_exits_before_lock_and_sink(self):
+        bridge = load_bridge()
+        with mock.patch.object(
+            bridge, "validate_socket_path"
+        ) as validate, mock.patch.object(
+            bridge, "acquire_instance_lock"
+        ) as acquire_lock, mock.patch.object(
+            bridge, "make_sink"
+        ) as make_sink:
+            result = bridge.main(["--socket", "/tmp/herdr.sock", "--check-socket"])
+
+        self.assertEqual(result, 0)
+        validate.assert_called_once_with(Path("/tmp/herdr.sock"))
+        acquire_lock.assert_not_called()
+        make_sink.assert_not_called()
 
     def test_fake_socket_workspace_stream_aggregates_and_updates_titles(self):
         bridge = load_bridge()

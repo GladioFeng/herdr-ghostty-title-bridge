@@ -1144,6 +1144,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--tty", help="OSC 输出 TTY，例如 /dev/ttys003")
     parser.add_argument("--terminal-pid", default=str(os.getppid()))
     parser.add_argument("--project", help="单次测试标题使用的 project 名称/路径")
+    parser.add_argument(
+        "--check-socket",
+        action="store_true",
+        help="仅检查 herdr socket owner/权限后退出",
+    )
     parser.add_argument("--reconnect-min", type=float, default=0.5)
     parser.add_argument("--reconnect-max", type=float, default=30.0)
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING"), default="INFO")
@@ -1174,6 +1179,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
     socket_path = resolve_socket_path(args.socket)
+    if args.check_socket:
+        validate_socket_path(socket_path)
+        return 0
     if not args.tab_id and not args.test_title:
         raise BridgeError("需要 anchor --tab-id 或 HERDR_TAB_ID")
     lock = acquire_instance_lock(args.terminal_pid, args.pane_id)
