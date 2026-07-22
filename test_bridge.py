@@ -159,8 +159,8 @@ class BridgeTests(unittest.TestCase):
                 "pane_id": "w1:p4",
                 "workspace_id": "w1",
                 "tab_id": "w1:t1",
-                "label": "claude",
-                "agent": "claude",
+                "label": "opencode",
+                "agent": "opencode",
                 "agent_status": "working",
             },
             {
@@ -171,6 +171,13 @@ class BridgeTests(unittest.TestCase):
                 "agent": "codex",
                 "agent_status": "idle",
             },
+            {
+                "pane_id": "w1:p6",
+                "workspace_id": "w1",
+                "tab_id": "w1:t2",
+                "label": "shell",
+                "agent_status": "working",
+            },
         ]
         self.assertEqual(
             bridge.format_workspace_title(
@@ -178,10 +185,11 @@ class BridgeTests(unittest.TestCase):
                 {"w1:t1": "backend", "w1:t2": "docs"},
             ),
             "🔴 backend/api | 🟡 backend/tests | 🔵 backend/docs | "
+            "🟡 backend/opencode | "
             "🟢 docs/other-tab",
         )
 
-    def test_tab_title_is_cleared_when_last_codex_status_disappears(self):
+    def test_tab_title_is_cleared_when_last_agent_status_disappears(self):
         bridge = load_bridge()
         pane = {
             "pane_id": "w1:p1",
@@ -1561,7 +1569,7 @@ class BridgeTests(unittest.TestCase):
                                 "pane_id": "w1:p2",
                                 "workspace_id": "w1",
                                 "agent_status": "working",
-                                "agent": "claude",
+                                "agent": "opencode",
                             },
                         }
                         connection.sendall(
@@ -1578,6 +1586,19 @@ class BridgeTests(unittest.TestCase):
                             },
                         }
                         connection.sendall((json.dumps(unknown) + "\n").encode())
+                        opencode_unknown = {
+                            "event": "pane_agent_status_changed",
+                            "data": {
+                                "type": "pane_agent_status_changed",
+                                "pane_id": "w1:p2",
+                                "workspace_id": "w1",
+                                "agent_status": "unknown",
+                                "agent": "opencode",
+                            },
+                        }
+                        connection.sendall(
+                            (json.dumps(opencode_unknown) + "\n").encode()
+                        )
 
             thread = threading.Thread(target=server, daemon=True)
             thread.start()
@@ -1597,7 +1618,7 @@ class BridgeTests(unittest.TestCase):
                     "🔴 api | 🟢 tests",
                     "🔴 api | 🔴 tests",
                     "🔴 api | 🟡 tests",
-                    "🔴 api",
+                    "🟡 tests",
                     "",
                 ],
             )

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # 代码目的：
-# 将 herdr 中 Codex agent 的事件状态同步到 Ghostty 当前 tab 标题。
+# 将 herdr 中 agent 的事件状态同步到 Ghostty 当前 tab 标题。
 #
 # 代码逻辑：
 # 1. 安全校验并连接 herdr Unix socket，用 session.snapshot 初始化目标 workspace。
@@ -11,7 +11,7 @@
 # - herdr Unix socket；managed pane 模式还需要 HERDR_PANE_ID、HERDR_TAB_ID。
 #
 # 预期输出：
-# - Ghostty tab 标题显示当前 workspace 各 Codex pane 的状态与名称。
+# - Ghostty tab 标题显示当前 workspace 各 agent pane 的状态与名称。
 
 """Event-driven bridge between herdr agent state and a Ghostty tab title."""
 
@@ -560,10 +560,10 @@ def resolve_anchor_identity(
     )
 
 
-def pane_is_codex(pane: dict[str, Any]) -> bool:
+def pane_has_agent(pane: dict[str, Any]) -> bool:
     for key in ("agent", "display_agent"):
         value = pane.get(key)
-        if isinstance(value, str) and value.lower().startswith("codex"):
+        if isinstance(value, str) and value.strip():
             return True
     return False
 
@@ -608,14 +608,14 @@ def pane_display_name(pane: dict[str, Any]) -> str:
 def format_workspace_title(
     panes: list[dict[str, Any]], tab_labels: dict[str, str]
 ) -> str:
-    """格式化 workspace 内所有 Codex pane；多 tab 时显示 `tab/pane`。"""
+    """格式化 workspace 内所有 agent pane；多 tab 时显示 `tab/pane`。"""
     items: list[str] = []
     show_tab = len(tab_labels) > 1
     for pane in panes:
         status = pane.get("agent_status")
         if status not in STATUSES:
             continue
-        if not pane_is_codex(pane):
+        if not pane_has_agent(pane):
             continue
         icon, _ = STATUSES[status]
         name = pane_display_name(pane)
@@ -1125,7 +1125,7 @@ def acquire_instance_lock(terminal_pid: str, pane_id: Optional[str]) -> BinaryIO
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Event-driven herdr Codex status -> Ghostty tab title bridge"
+        description="Event-driven herdr agent status -> Ghostty tab title bridge"
     )
     parser.add_argument("--socket", help="herdr Unix socket；默认按 herdr 规则解析")
     parser.add_argument(

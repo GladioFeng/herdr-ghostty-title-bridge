@@ -1,14 +1,13 @@
-# herdr → Ghostty Codex title bridge
+# herdr → Ghostty agent title bridge
 
 ## TL;DR
 
-bridge 使用 herdr 0.7.3 / protocol 16 的 Unix socket event API；标题聚合当前 workspace 内所有 tab/pane 的 Codex 状态，并把历史 replay burst 合并为一次 authoritative snapshot，不执行 `herdr agent list` 轮询。
+bridge 使用 herdr 的 Unix socket event API；标题聚合当前 workspace 内所有 tab/pane 的 agent 状态（包括 Codex 和 opencode），并把历史 replay burst 合并为一次 authoritative snapshot，不执行 `herdr agent list` 轮询。
 
 ---
 
 ## 验证基线
 
-- `herdr 0.7.3`，socket protocol `16`。
 - 本地 server 默认 socket 路径是 `~/.config/herdr/herdr.sock`；remote attach 使用远端环境提供的 `HERDR_SOCKET_PATH`。
 - 本轮 workspace 聚合代码已在 macOS 系统 Python 3.9 与当前 Python 3.14 完成标准库测试；当前 shell 不在 herdr managed pane，local/remote workspace live 状态仍需部署后验证。
 - Codex integration 是 `current (v6)`，入口为 `~/.codex/herdr-agent-state.sh`。
@@ -20,7 +19,7 @@ bridge 使用 herdr 0.7.3 / protocol 16 的 Unix socket event API；标题聚合
 ## 架构与边界
 
 ```text
-Codex screen/session integration
+Agent screen/session integration
           │ pane agent state
           ▼
 herdr server Unix socket
@@ -71,7 +70,7 @@ bridge 断线后按 `0.5s → 1s → 2s ... → 30s` 自动重连。该 timer �
 
 ## 使用与快速重启
 
-`herdr-title-restart` 必须在 herdr managed pane 的交互式 fish 中运行。它只重启当前 pane 的 title bridge，不重启 herdr、Codex 或远程连接。更新 dots 后，已经打开的 pane 先加载一次新版 fish 配置：
+`herdr-title-restart` 必须在 herdr managed pane 的交互式 fish 中运行。它只重启当前 pane 的 title bridge，不重启 herdr、agent 或远程连接。更新 dots 后，已经打开的 pane 先加载一次新版 fish 配置：
 
 ```fish
 source ~/.config/fish/conf.d/herdr-ghostty-title-bridge.fish
@@ -84,7 +83,7 @@ herdr-title-restart
 herdr-title-restart
 ```
 
-命令成功时会输出新的 bridge PID。若 Codex 正占用前台，先退出到 fish，完成重启后再运行 `codex`。
+命令成功时会输出新的 bridge PID。若 agent 正占用前台，先退出到 fish，完成重启后再重新运行 agent。
 
 ### Local：Ghostty 中直接运行 herdr
 
@@ -168,7 +167,7 @@ fake server 的 workspace 聚合测试会验证以下状态转换：
 (empty title / clear)
 ```
 
-跨 tab 单元测试另行验证 `🔴 backend/api | 🟡 backend/tests | 🔵 docs/writer` 格式及非 Codex pane 过滤。
+跨 tab 单元测试另行验证 Codex 与 opencode 聚合、`🔴 backend/api | 🟡 backend/opencode | 🔵 docs/writer` 格式及非 agent pane 过滤。
 
 ### 2. replay 性能接受测试
 
