@@ -4,7 +4,7 @@
 #
 # 代码逻辑：
 # 1. 安全校验并连接 herdr Unix socket，用 session.snapshot 初始化目标 workspace。
-# 2. 由单 reader 订阅事件；status 立即处理，历史 control replay 合并后再 snapshot。
+# 2. 由单 reader 订阅事件；status/title 立即处理，control replay 合并后 snapshot。
 # 3. 通过安全 OSC 或 herdr client API 更新标题，断线后按稳定时长退避重连。
 #
 # 必需输入：
@@ -144,9 +144,9 @@ def project_name(cwd: Optional[Union[str, os.PathLike]]) -> str:
 
 
 def workspace_subscription_request(
-    pane_ids: list[str], request_id: str
+    pane_ids: list[str], request_id: str, protocol: object = None
 ) -> dict[str, Any]:
-    """订阅一个 workspace 当前所有 pane 的 status 与 lifecycle 事件。"""
+    """订阅一个 workspace 当前所有 pane 的 status、title 与 lifecycle 事件。"""
     subscriptions = [
         {"type": "pane.agent_status_changed", "pane_id": pane_id}
         for pane_id in pane_ids
@@ -165,6 +165,9 @@ def workspace_subscription_request(
             {"type": "layout.updated"},
         ]
     )
+    # v0.7.3/0.7.4 都报 protocol 16；17 才能可靠判定支持该事件。
+    if isinstance(protocol, int) and protocol >= 17:
+        subscriptions.append({"type": "pane.updated"})
     return {
         "id": request_id,
         "method": "events.subscribe",
@@ -587,14 +590,35 @@ def git_repo_branch(cwd: str) -> Optional[str]:
     return sanitize_title(f" {repo}  {branch}", limit=32) or None
 
 
+def terminal_thread_title(value: object) -> Optional[str]:
+    """从 Codex terminal title 提取稳定 thread title，忽略 spinner 与 UUID。"""
+    if not isinstance(value, str):
+        return None
+    thread_title = value.split(" | ", 1)[0]
+    thread_title = re.sub(r"^\[\*\]\s*", "", thread_title)
+    thread_title = re.sub(r"\s+[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+.*$", "", thread_title)
+    try:
+        uuid.UUID(thread_title)
+    except ValueError:
+        return sanitize_title(thread_title, limit=32) or None
+    return None
+
+
 def pane_display_name(pane: dict[str, Any]) -> str:
     """返回适合紧凑 tab title 的 pane 名称。"""
-    for key in ("label", "title"):
-        value = pane.get(key)
-        if isinstance(value, str):
-            cleaned = sanitize_title(value, limit=32)
-            if cleaned:
-                return cleaned
+    value = pane.get("title")
+    if isinstance(value, str):
+        cleaned = sanitize_title(value, limit=32)
+        if cleaned:
+            return cleaned
+    thread_title = terminal_thread_title(pane.get("terminal_title_stripped"))
+    if thread_title:
+        return thread_title
+    value = pane.get("label")
+    if isinstance(value, str):
+        cleaned = sanitize_title(value, limit=32)
+        if cleaned:
+            return cleaned
     for key in ("foreground_cwd", "cwd"):
         value = pane.get(key)
         if isinstance(value, str):
@@ -603,6 +627,41 @@ def pane_display_name(pane: dict[str, Any]) -> str:
                 return name
     pane_id = pane.get("pane_id")
     return sanitize_title(pane_id, limit=32) if isinstance(pane_id, str) else "pane"
+
+
+def pane_render_signature(pane: dict[str, Any]) -> tuple[object, ...]:
+    """只保留影响外层标题的字段，过滤 Codex spinner-only 更新。"""
+    name_source: tuple[object, ...]
+    value = pane.get("title")
+    cleaned = sanitize_title(value, limit=32) if isinstance(value, str) else ""
+    if cleaned:
+        name_source = ("title", cleaned)
+    elif thread_title := terminal_thread_title(
+        pane.get("terminal_title_stripped")
+    ):
+        name_source = ("thread", thread_title)
+    else:
+        value = pane.get("label")
+        cleaned = sanitize_title(value, limit=32) if isinstance(value, str) else ""
+        if cleaned:
+            name_source = ("label", cleaned)
+        else:
+            terminal_title = pane.get("terminal_title_stripped")
+            terminal_tail = None
+            if isinstance(terminal_title, str) and " | " in terminal_title:
+                terminal_tail = terminal_title.rsplit(" | ", 1)[1]
+            name_source = (
+                "cwd",
+                pane.get("foreground_cwd"),
+                pane.get("cwd"),
+                terminal_tail,
+            )
+    return (
+        pane.get("agent_status"),
+        pane_has_agent(pane),
+        pane.get("tab_id"),
+        name_source,
+    )
 
 
 def format_workspace_title(
@@ -868,7 +927,7 @@ def run_workspace_subscription(
     *,
     on_subscribed: Optional[Callable[[], None]] = None,
 ) -> None:
-    """聚合目标 workspace；status 立即处理，control burst 合并后 snapshot。"""
+    """聚合目标 workspace；status/title 立即处理，control burst 合并 snapshot。"""
     initial = snapshot(socket_path)
     anchor_terminal_id: Optional[str] = None
     current_snapshot = initial
@@ -925,7 +984,11 @@ def run_workspace_subscription(
 
     sub_id = request_id("subscribe-workspace")
     with JsonLineSocket(socket_path) as client:
-        client.send(workspace_subscription_request(list(panes), sub_id))
+        client.send(
+            workspace_subscription_request(
+                list(panes), sub_id, current_snapshot.get("protocol")
+            )
+        )
         if client.socket is not None:
             client.socket.settimeout(None)
         event_reader = SocketEventReader(client)
@@ -1012,6 +1075,36 @@ def run_workspace_subscription(
                         and focused_workspace_id != workspace_id
                     ):
                         active = False
+
+                if name in {"pane.updated", "pane_updated"}:
+                    updated_pane = data.get("pane")
+                    if not isinstance(updated_pane, dict):
+                        continue
+                    pane_id = updated_pane.get("pane_id")
+                    if not isinstance(pane_id, str) or pane_id not in panes:
+                        continue
+                    if updated_pane.get("workspace_id") != workspace_id:
+                        if dirty_first is None:
+                            dirty_first = received_at
+                        dirty_last = received_at
+                        continue
+                    previous = panes[pane_id]
+                    previous_revision = previous.get("revision")
+                    updated_revision = updated_pane.get("revision")
+                    if (
+                        isinstance(previous_revision, int)
+                        and isinstance(updated_revision, int)
+                        and updated_revision <= previous_revision
+                    ):
+                        continue
+                    panes[pane_id] = dict(updated_pane)
+                    if (
+                        active
+                        and pane_render_signature(previous)
+                        != pane_render_signature(updated_pane)
+                    ):
+                        render()
+                    continue
 
                 parsed_change = agent_status_change_event(message)
                 if parsed_change is not None:

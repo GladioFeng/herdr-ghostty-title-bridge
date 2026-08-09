@@ -25,6 +25,7 @@ import pty
 import select
 import socket
 import stat
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -35,6 +36,7 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 SCRIPT = HERE / "herdr-ghostty-title-bridge.py"
 FISH_CONFIG = REPO_ROOT / ".config/fish/conf.d/herdr-ghostty-title-bridge.fish"
+ENV_CONFIG = REPO_ROOT / ".config/fish/conf.d/00_env.fish"
 CHEZMOI_LINK = (
     REPO_ROOT
     / "home/dot_local/bin/symlink_herdr-ghostty-title-bridge.py.tmpl"
@@ -74,14 +76,171 @@ class BridgeTests(unittest.TestCase):
             fish_config,
         )
 
-    def test_fish_config_checks_recorded_bridge_pid_liveness(self):
+    def test_fish_config_checks_recorded_bridge_pid_identity(self):
         config = FISH_CONFIG.read_text(encoding="utf-8")
         self.assertIn(
             "__HERDR_GHOSTTY_TITLE_BRIDGE_PID",
             config,
             "fish 配置只记录 pane marker，bridge 退出后无法重新 source 启动",
         )
-        self.assertIn("kill -0", config, "fish 配置没有验证已记录 PID 是否仍存活")
+        self.assertIn("function __herdr_title_bridge_pid_is_live", config)
+        self.assertIn('-o stat=', config, "fish 配置没有识别 zombie bridge")
+
+    def test_fish_env_forces_bridge_enabled_globally(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_home = Path(tmp) / "config"
+            (config_home / "fish").mkdir(parents=True)
+            environ = os.environ.copy()
+            environ["XDG_CONFIG_HOME"] = str(config_home)
+            environ["HERDR_TITLE_BRIDGE_ENABLED"] = "0"
+            result = subprocess.run(
+                [
+                    "fish",
+                    "-c",
+                    (
+                        f'source "{ENV_CONFIG}"; source "{FISH_CONFIG}"; '
+                        "printf 'parent=%s\\n' \"$HERDR_TITLE_BRIDGE_ENABLED\"; "
+                        "fish -c 'printf \"child=%s\\\\n\" "
+                        "\"$HERDR_TITLE_BRIDGE_ENABLED\"'; "
+                        "__herdr_title_bridge_is_enabled; "
+                        "and echo helper=enabled"
+                    ),
+                ],
+                env=environ,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout.splitlines(),
+                ["parent=1", "child=1", "helper=enabled"],
+            )
+
+    def test_fish_liveness_rejects_zombie_and_reused_pid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_ps = Path(tmp) / "ps"
+            fake_ps.write_text(
+                """#!/bin/sh
+case "$*" in
+  *stat=*) printf '%s\n' "$FAKE_PS_STAT" ;;
+  *command=*) printf '%s\n' "$FAKE_PS_COMMAND" ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            fake_ps.chmod(0o755)
+            environ = os.environ.copy()
+            environ["PATH"] = f"{tmp}:{environ['PATH']}"
+            bridge_path = (
+                Path.home() / ".local/bin/herdr-ghostty-title-bridge.py"
+            )
+            bridge_command = (
+                f"python3 {bridge_path} --socket /tmp/herdr.sock "
+                "--pane-id w1:p1 --tab-id w1:t1 --transport herdr-client "
+                "--terminal-pid 4240"
+            )
+            fish_script = (
+                f'source "{FISH_CONFIG}"; '
+                "__herdr_title_bridge_pid_is_live 4242 w1:p1 4240"
+            )
+
+            for process_stat, process_command, expected in (
+                ("S", bridge_command, 0),
+                ("Z", bridge_command, 1),
+                ("S", bridge_command.replace("w1:p1", "w1:p1-extra"), 1),
+                ("S", bridge_command.replace("4240", "42400"), 1),
+                (
+                    "S",
+                    f"python3 -c pass {bridge_path} --pane-id w1:p1 "
+                    "--terminal-pid 4240",
+                    1,
+                ),
+                ("S", "sleep 10", 1),
+            ):
+                with self.subTest(stat=process_stat, command=process_command):
+                    environ["FAKE_PS_STAT"] = process_stat
+                    environ["FAKE_PS_COMMAND"] = process_command
+                    result = subprocess.run(
+                        ["fish", "-c", fish_script],
+                        env=environ,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_fish_restart_disabled_has_no_side_effects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            config_home = root / "config"
+            fake_bin = root / "bin"
+            bridge_path = home / ".local/bin/herdr-ghostty-title-bridge.py"
+            bridge_path.parent.mkdir(parents=True)
+            (config_home / "fish").mkdir(parents=True)
+            fake_bin.mkdir()
+            check_sentinel = root / "check-called"
+            kill_sentinel = root / "kill-called"
+            bridge_path.write_text(
+                "#!/bin/sh\n: > \"$FAKE_CHECK_SENTINEL\"\nexit 0\n",
+                encoding="utf-8",
+            )
+            bridge_path.chmod(0o755)
+            fake_ps = fake_bin / "ps"
+            fake_ps.write_text(
+                """#!/bin/sh
+case "$*" in
+  *stat=*) printf 'S\n' ;;
+  *command=*) printf '%s\n' "$FAKE_PS_COMMAND" ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            fake_ps.chmod(0o755)
+            fake_kill = fake_bin / "kill"
+            fake_kill.write_text(
+                "#!/bin/sh\n: > \"$FAKE_KILL_SENTINEL\"\nexit 0\n",
+                encoding="utf-8",
+            )
+            fake_kill.chmod(0o755)
+
+            environ = os.environ.copy()
+            environ.update(
+                {
+                    "HOME": str(home),
+                    "XDG_CONFIG_HOME": str(config_home),
+                    "PATH": f"{fake_bin}:{environ['PATH']}",
+                    "HERDR_ENV": "1",
+                    "HERDR_SOCKET_PATH": str(root / "herdr.sock"),
+                    "HERDR_PANE_ID": "w1:p1",
+                    "HERDR_TAB_ID": "w1:t1",
+                    "HERDR_TITLE_BRIDGE_ENABLED": "0",
+                    "__HERDR_GHOSTTY_TITLE_BRIDGE_PID": "4242",
+                    "__HERDR_GHOSTTY_TITLE_BRIDGE_PANE": "w1:p1",
+                    "__HERDR_GHOSTTY_TITLE_BRIDGE_TERMINAL_PID": "4240",
+                    "FAKE_CHECK_SENTINEL": str(check_sentinel),
+                    "FAKE_KILL_SENTINEL": str(kill_sentinel),
+                    "FAKE_PS_COMMAND": (
+                        f"python3 {bridge_path} --socket {root / 'herdr.sock'} "
+                        "--pane-id w1:p1 --tab-id w1:t1 "
+                        "--transport herdr-client --terminal-pid 4240"
+                    ),
+                }
+            )
+            result = subprocess.run(
+                [
+                    "fish",
+                    "-i",
+                    "-c",
+                    f'source "{FISH_CONFIG}"; herdr-title-restart',
+                ],
+                env=environ,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("HERDR_TITLE_BRIDGE_ENABLED=0", result.stderr)
+            self.assertFalse(check_sentinel.exists())
+            self.assertFalse(kill_sentinel.exists())
 
     def test_fish_config_allows_remote_managed_pane_without_term_program(self):
         config = FISH_CONFIG.read_text(encoding="utf-8")
@@ -109,7 +268,8 @@ class BridgeTests(unittest.TestCase):
         config = FISH_CONFIG.read_text(encoding="utf-8")
         self.assertIn("function herdr-title-restart", config)
         self.assertIn("--check-socket", config)
-        self.assertIn('command ps -p "$old_pid" -o command=', config)
+        self.assertIn("__HERDR_GHOSTTY_TITLE_BRIDGE_TERMINAL_PID", config)
+        self.assertIn("if not __herdr_title_bridge_is_enabled", config)
         self.assertIn(
             'source "$HOME/.config/fish/conf.d/herdr-ghostty-title-bridge.fish"',
             config,
@@ -316,7 +476,7 @@ class BridgeTests(unittest.TestCase):
     def test_workspace_subscription_watches_status_and_lifecycle(self):
         bridge = load_bridge()
         request = bridge.workspace_subscription_request(
-            ["w1:p1", "w1:p2", "w1:p3"], "sub-workspace"
+            ["w1:p1", "w1:p2", "w1:p3"], "sub-workspace", 17
         )
         subscriptions = request["params"]["subscriptions"]
         for pane_id in ("w1:p1", "w1:p2", "w1:p3"):
@@ -329,6 +489,7 @@ class BridgeTests(unittest.TestCase):
         for event_type in (
             "pane.created",
             "pane.closed",
+            "pane.updated",
             "pane.moved",
             "tab.created",
             "tab.closed",
@@ -336,6 +497,23 @@ class BridgeTests(unittest.TestCase):
             "tab.moved",
         ):
             self.assertIn({"type": event_type}, subscriptions)
+
+        for protocol, expected in (
+            (None, False),
+            (16, False),
+            (17, True),
+            (19, True),
+            ("19", False),
+        ):
+            with self.subTest(protocol=protocol):
+                gated = bridge.workspace_subscription_request(
+                    ["w1:p1"], "sub-gated", protocol
+                )["params"]["subscriptions"]
+                self.assertEqual({"type": "pane.updated"} in gated, expected)
+                self.assertIn(
+                    {"type": "pane.agent_status_changed", "pane_id": "w1:p1"},
+                    gated,
+                )
 
     def test_osc_title_strips_control_characters(self):
         bridge = load_bridge()
@@ -566,7 +744,7 @@ class BridgeTests(unittest.TestCase):
             (repo / ".git").mkdir()
             self.assertEqual(bridge.project_name(nested), "sample-repo")
 
-    def test_pane_name_prefers_label_title_then_git_context(self):
+    def test_pane_name_prefers_thread_title_then_label_and_git_context(self):
         bridge = load_bridge()
         with mock.patch.object(
             bridge.subprocess,
@@ -584,12 +762,33 @@ class BridgeTests(unittest.TestCase):
                     bridge.pane_display_name(
                         {
                             "label": "api",
-                            "title": "ignored",
+                            "title": "reported-title",
+                            "terminal_title_stripped": "terminal-title | Ready | main",
                             "foreground_cwd": "/tmp/sample-repo",
                         }
                     ),
                     bridge.pane_display_name(
-                        {"title": "tests", "foreground_cwd": "/tmp/sample-repo"}
+                        {
+                            "terminal_title_stripped": "[*] 网络分析-pulldown-rna | Ready | main",
+                            "foreground_cwd": "/tmp/sample-repo",
+                        }
+                    ),
+                    bridge.pane_display_name(
+                        {
+                            "terminal_title_stripped": "thread-title ⠦ Working | main",
+                            "foreground_cwd": "/tmp/sample-repo",
+                        }
+                    ),
+                    bridge.pane_display_name(
+                        {
+                            "terminal_title_stripped": (
+                                "019fe604-a5b7-7fc3-b715-4ef591385ff9 ⠦ Working | main"
+                            ),
+                            "label": "unnamed-thread",
+                        }
+                    ),
+                    bridge.pane_display_name(
+                        {"label": "tests", "foreground_cwd": "/tmp/sample-repo"}
                     ),
                     bridge.pane_display_name(
                         {"pane_id": "w1:p1", "foreground_cwd": "/tmp/sample-repo"}
@@ -598,9 +797,44 @@ class BridgeTests(unittest.TestCase):
                         {"pane_id": "w1:p2", "cwd": "/tmp/not-a-repo"}
                     ),
                 ],
-                ["api", "tests", " sample-repo  feature/title", "not-a-repo"],
+                [
+                    "reported-title",
+                    "网络分析-pulldown-rna",
+                    "thread-title",
+                    "unnamed-thread",
+                    "tests",
+                    " sample-repo  feature/title",
+                    "not-a-repo",
+                ],
             )
             self.assertEqual(git_run.call_count, 2)
+
+    def test_pane_render_signature_ignores_spinner_only_updates(self):
+        bridge = load_bridge()
+        pane = {
+            "pane_id": "w1:p1",
+            "tab_id": "w1:t1",
+            "agent": "codex",
+            "agent_status": "working",
+            "terminal_title_stripped": "thread-title ⠦ Working | main",
+        }
+        spinner_update = dict(
+            pane,
+            terminal_title_stripped="thread-title ⠧ Working | main",
+        )
+        renamed = dict(
+            pane,
+            terminal_title_stripped="renamed-title ⠧ Working | main",
+        )
+
+        self.assertEqual(
+            bridge.pane_render_signature(pane),
+            bridge.pane_render_signature(spinner_update),
+        )
+        self.assertNotEqual(
+            bridge.pane_render_signature(pane),
+            bridge.pane_render_signature(renamed),
+        )
 
     def test_linux_lock_directory_uses_xdg_runtime_directory(self):
         bridge = load_bridge()
@@ -839,6 +1073,7 @@ class BridgeTests(unittest.TestCase):
             {"type": "pane.agent_status_changed", "pane_id": "w1:p1"},
             subscriptions,
         )
+        self.assertNotIn({"type": "pane.updated"}, subscriptions)
         self.assertEqual(sink.titles, ["🟡 actual"])
 
     def test_live_tab_compaction_uses_cached_terminal_id_without_process_rpc(self):
@@ -941,6 +1176,93 @@ class BridgeTests(unittest.TestCase):
         resolve_anchor.assert_called_once()
         process_rpc.assert_not_called()
         self.assertEqual(sink.titles, ["🟡 api", "🟡 api-renamed"])
+
+    def test_pane_updated_rejects_stale_revision_and_refreshes_title(self):
+        bridge = load_bridge()
+        initial = {
+            "protocol": 19,
+            "focused_workspace_id": "w1",
+            "focused_tab_id": "w1:t1",
+            "panes": [
+                {
+                    "pane_id": "w1:p1",
+                    "workspace_id": "w1",
+                    "tab_id": "w1:t1",
+                    "agent": "codex",
+                    "agent_status": "working",
+                    "revision": 10,
+                    "terminal_title_stripped": "current-title | Ready | main",
+                }
+            ],
+            "layouts": [],
+        }
+        stale_pane = dict(
+            initial["panes"][0],
+            revision=9,
+            terminal_title_stripped="stale-title ⠦ Working | main",
+        )
+        equal_pane = dict(
+            initial["panes"][0],
+            terminal_title_stripped="equal-stale-title ⠧ Working | main",
+        )
+        updated_pane = dict(
+            initial["panes"][0],
+            revision=11,
+            terminal_title_stripped="new-title ⠇ Working | main",
+        )
+        subscriptions = []
+
+        class FakeClient:
+            socket = None
+            timeout = 5.0
+
+            def __init__(self, *_args, **_kwargs):
+                self.subscribe_id = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+            def send(self, message):
+                self.subscribe_id = message["id"]
+                subscriptions.extend(message["params"]["subscriptions"])
+
+            def messages(self):
+                yield {
+                    "id": self.subscribe_id,
+                    "result": {"type": "events_subscribed"},
+                }
+                yield {
+                    "event": "pane_updated",
+                    "data": {"type": "pane_updated", "pane": stale_pane},
+                }
+                yield {
+                    "event": "pane_updated",
+                    "data": {"type": "pane_updated", "pane": equal_pane},
+                }
+                yield {
+                    "event": "pane_updated",
+                    "data": {"type": "pane_updated", "pane": updated_pane},
+                }
+                threading.Event().wait(0.1)
+                raise bridge.BridgeError("socket closed")
+
+        sink = RecordingSink()
+        with mock.patch.object(
+            bridge, "snapshot", return_value=initial
+        ) as snapshots, mock.patch.object(bridge, "JsonLineSocket", FakeClient):
+            with self.assertRaises(bridge.BridgeError):
+                bridge.run_workspace_subscription(
+                    Path("/tmp/fake-herdr.sock"),
+                    "w1:t1",
+                    sink,
+                )
+
+        snapshots.assert_called_once()
+        self.assertIn({"type": "pane.updated"}, subscriptions)
+        self.assertEqual(sink.titles, ["🟡 current-title", "🟡 new-title"])
 
     def test_workspace_focus_away_gates_status_before_reconcile(self):
         bridge = load_bridge()
