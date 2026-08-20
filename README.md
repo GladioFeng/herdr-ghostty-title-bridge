@@ -32,6 +32,10 @@ bridge (one per managed pane)
 foreground herdr client ── OSC title ──▶ Ghostty current tab
 ```
 
+已知性能局限：当前是“每个 managed pane 一个 bridge”，但每个 bridge 都会订阅并聚合所在 workspace 的全部 panes。若同一 workspace 有 `P` 个 panes，就会产生 `P` 个常驻 Python 进程、`P` 个 reader threads 和 `P` 条重复订阅；每次状态变更会由这些实例重复遍历同一批 panes，并可能重复调用 `client.window_title.set`，最坏渲染工作接近 `O(P²)`。pane 数量增加时可能造成可感知卡顿。
+
+因此，仓库当前保持 `HERDR_TITLE_BRIDGE_ENABLED=0`。在改成“每个 Herdr socket/server 只保留一个 watcher”、并以 socket 路径作为单实例 key 之前，不应重新启用该 bridge。
+
 直接从 herdr 内部 pane 向 `/dev/tty` 写 OSC 只会写入 herdr 管理的内层 PTY，不能可靠越过 multiplexer 更新外层 Ghostty。默认 fish 配置因此使用 herdr 0.7.3 提供的 `client.window_title.set`；herdr foreground client 再更新外层 terminal title。
 
 脚本保留严格的 direct OSC transport，供下文 `--test-title` 在 Ghostty 外层 shell 手动验收。正式同步统一使用 `herdr-client`。OSC payload 固定为 `ESC ] 0 ; title BEL`，标题中的控制字符会先删除，避免 escape injection。
