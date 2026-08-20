@@ -328,6 +328,8 @@ def terminal_thread_title(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     title = value.split(" | ", 1)[0]
+    if "[herdr-title]:" in title:
+        return None
     title = re.sub(r"^\[\*\]\s*", "", title)
     title = re.sub(r"\s+[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+.*$", "", title)
     try:
@@ -353,9 +355,10 @@ def pane_display_name(
     thread = terminal_thread_title(pane.get("terminal_title_stripped"))
     if thread:
         return thread
-    label = sanitize_title(pane.get("label"), 32)
-    if label:
-        return label
+    for key in ("label", "name"):
+        label = sanitize_title(pane.get(key), 32)
+        if label:
+            return label
     for key in ("foreground_cwd", "cwd"):
         cwd = pane.get(key)
         if isinstance(cwd, str) and cwd:
@@ -465,7 +468,10 @@ def render_snapshot(
         if isinstance(agent.get("pane_id"), str)
     }
     order = [
-        pane_id for tab_id in tab_ids for pane_id in tab_pane_order(snapshot, tab_id)
+        pane_id
+        for tab_id in tab_ids
+        for pane_id in tab_pane_order(snapshot, tab_id)
+        if pane_id in by_id
     ]
     order.extend(pane_id for pane_id in by_id if pane_id not in order)
     live_cwds: set[str] = set()

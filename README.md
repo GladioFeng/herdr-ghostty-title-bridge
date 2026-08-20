@@ -6,7 +6,7 @@
 🔴 backend/api | 🟡 tests/unit | 🔵 docs/writer
 ```
 
-状态映射：`blocked=🔴`、`working=🟡`、`done=🔵`、`idle=🟢`。名称优先使用 pane title 、 Codex thread title 、 label 、 Git repo/branch ，最后退回 cwd 或 pane id 。
+状态映射：`blocked=🔴`、`working=🟡`、`done=🔵`、`idle=🟢`。名称优先使用 pane title 、 Codex thread title 、 label/agent name 、 Git repo/branch ，最后退回 cwd 或 pane id 。
 
 ## 为什么是单 watcher
 

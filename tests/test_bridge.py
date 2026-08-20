@@ -92,7 +92,13 @@ def snapshot_fixture():
         ],
         "panes": [],
         "layouts": [
-            {"tab_id": "tests", "panes": [{"pane_id": "p2", "rect": {"x": 0, "y": 0}}]},
+            {
+                "tab_id": "tests",
+                "panes": [
+                    {"pane_id": "shell-only", "rect": {"x": 0, "y": 0}},
+                    {"pane_id": "p2", "rect": {"x": 20, "y": 0}},
+                ],
+            },
             {
                 "tab_id": "backend",
                 "panes": [
@@ -148,6 +154,7 @@ class BridgeTests(unittest.TestCase):
             "title": "title",
             "terminal_title_stripped": "thread | Ready",
             "label": "label",
+            "name": "agent-name",
             "cwd": "/tmp/repo",
         }
         self.assertEqual(bridge.pane_display_name(base, cache, live), "title")
@@ -157,6 +164,10 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(bridge.pane_display_name(base, cache, live), "thread")
         base["terminal_title_stripped"] = str(__import__("uuid").uuid4())
         self.assertEqual(bridge.pane_display_name(base, cache, live), "label")
+        base["label"] = ""
+        self.assertEqual(bridge.pane_display_name(base, cache, live), "agent-name")
+        base["terminal_title_stripped"] = " [herdr-title]: ~/code/repo"
+        self.assertEqual(bridge.pane_display_name(base, cache, live), "agent-name")
 
     def test_git_cache_avoids_repeated_subprocess(self):
         with tempfile.TemporaryDirectory() as directory:
