@@ -1,0 +1,872 @@
+#!/usr/bin/env python3
+# 代码目的：
+# 将 Herdr 当前 workspace 的逐 agent 运行状态同步到 Ghostty 标题。
+#
+# 代码逻辑：
+# 1. 每个 Herdr socket 只启动一个 watcher ，订阅低流量事件。
+# 2. 事件突发合并后重读 session.snapshot ，按 layout 生成详细标题。
+# 3. 标题变化时写入 foreground client ，并定时重推以覆盖 reattach 。
+#
+# 必需输入：
+# - HERDR_SOCKET_PATH 指向当前 Herdr server 的 Unix socket 。
+#
+# 预期输出：
+# - Ghostty 当前 tab 标题显示当前 workspace 中各 agent 状态与名称。
+
+"""Single-watcher Herdr plugin for detailed Ghostty agent titles."""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import select
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+PLUGIN_ID = "ghostty-agent-title"
+STATUSES = {
+    "blocked": "🔴",
+    "working": "🟡",
+    "done": "🔵",
+    "idle": "🟢",
+}
+SUBSCRIPTIONS = (
+    "pane.created",
+    "pane.updated",
+    "pane.closed",
+    "pane.exited",
+    "pane.agent_detected",
+    "pane.focused",
+    "pane.moved",
+    "tab.created",
+    "tab.closed",
+    "tab.focused",
+    "tab.renamed",
+    "tab.moved",
+    "workspace.created",
+    "workspace.updated",
+    "workspace.closed",
+    "workspace.focused",
+    "layout.updated",
+)
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+MAX_JSON_FRAME_BYTES = 1024 * 1024
+MAX_ERROR_TEXT = 512
+MAX_TITLE_CHARS = 200
+ACK_TIMEOUT_SECONDS = 5.0
+QUIET_SECONDS = 0.05
+HARD_DEBOUNCE_SECONDS = 0.25
+RECONCILE_SECONDS = 10.0
+STABLE_SECONDS = 5.0
+ABANDON_AFTER_SECONDS = 600.0
+LOG_MAX_BYTES = 256 * 1024
+
+
+class BridgeError(RuntimeError):
+    """Recoverable Herdr/socket error."""
+
+
+def safe_error_text(value: object, limit: int = MAX_ERROR_TEXT) -> str:
+    try:
+        text = repr(value)
+    except Exception:
+        text = f"<{type(value).__name__}>"
+    text = text.replace("\r", "\\r").replace("\n", "\\n")
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def sanitize_title(value: object, limit: int = MAX_TITLE_CHARS) -> str:
+    if not isinstance(value, str):
+        return ""
+    value = value.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return " ".join(CONTROL_RE.sub("", value).split())[:limit]
+
+
+def socket_path() -> Path:
+    value = os.environ.get("HERDR_SOCKET_PATH")
+    if value:
+        return Path(value).expanduser()
+    return Path("~/.config/herdr/herdr.sock").expanduser()
+
+
+def plugin_root() -> Path:
+    value = os.environ.get("HERDR_PLUGIN_ROOT")
+    if value:
+        return Path(value).expanduser()
+    return Path(__file__).resolve().parent.parent
+
+
+def state_dir() -> Path:
+    value = os.environ.get("HERDR_PLUGIN_STATE_DIR")
+    if value:
+        path = Path(value).expanduser()
+    else:
+        base = Path(os.environ.get("XDG_STATE_HOME", "~/.local/state")).expanduser()
+        path = base / "herdr" / "plugins" / PLUGIN_ID
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+    return path
+
+
+def socket_tag(path: Path | None = None) -> str:
+    real = os.path.realpath(path or socket_path())
+    return hashlib.sha256(real.encode()).hexdigest()[:16]
+
+
+def state_path(kind: str, path: Path | None = None) -> Path:
+    suffix = {"lock": "lock", "log": "log", "err": "err"}[kind]
+    return state_dir() / f"watcher-{socket_tag(path)}.{suffix}"
+
+
+def validate_socket_path(path: Path) -> os.stat_result:
+    """Reject replaceable, foreign, or publicly accessible Unix sockets."""
+    path = Path(path)
+    try:
+        parent = os.lstat(path.parent)
+        metadata = os.lstat(path)
+    except OSError as error:
+        raise BridgeError(
+            f"无法检查 Herdr socket {path}: {safe_error_text(error)}"
+        ) from error
+    euid = os.geteuid()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != euid:
+        raise BridgeError(f"Herdr socket 父目录不属于当前用户：{path.parent}")
+    if stat.S_IMODE(parent.st_mode) & 0o022:
+        raise BridgeError(f"Herdr socket 父目录可被其他用户写入：{path.parent}")
+    if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != euid:
+        raise BridgeError(f"Herdr socket 非当前用户的 Unix socket ：{path}")
+    if stat.S_IMODE(metadata.st_mode) & 0o077:
+        raise BridgeError(f"Herdr socket 允许 group/other 访问：{path}")
+    return metadata
+
+
+def connect_socket(path: Path, timeout: float = ACK_TIMEOUT_SECONDS) -> socket.socket:
+    before = validate_socket_path(path)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(timeout)
+        client.connect(str(path))
+        after = validate_socket_path(path)
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            raise BridgeError("Herdr socket 在连接期间被替换")
+        return client
+    except Exception:
+        client.close()
+        raise
+
+
+def request(
+    method: str, params: dict[str, Any] | None = None, path: Path | None = None
+) -> dict[str, Any]:
+    path = path or socket_path()
+    request_id = f"ghostty-title:{method}:{uuid.uuid4().hex}"
+    client = connect_socket(path)
+    try:
+        payload = {"id": request_id, "method": method, "params": params or {}}
+        client.sendall(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+            + b"\n"
+        )
+        buffer = b""
+        while b"\n" not in buffer:
+            chunk = client.recv(65536)
+            if not chunk:
+                raise BridgeError(f"{method}: Herdr socket 已关闭")
+            buffer += chunk
+            if len(buffer) > MAX_JSON_FRAME_BYTES:
+                raise BridgeError(
+                    f"{method}: JSON frame 超过 {MAX_JSON_FRAME_BYTES} bytes"
+                )
+        line = buffer.split(b"\n", 1)[0]
+        reply = json.loads(line)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise BridgeError(f"{method}: 无效 JSON: {safe_error_text(error)}") from error
+    finally:
+        client.close()
+    if not isinstance(reply, dict) or reply.get("id") != request_id:
+        raise BridgeError(f"{method}: 未知响应 {safe_error_text(reply)}")
+    if "error" in reply:
+        raise BridgeError(
+            f"{method}: Herdr API error {safe_error_text(reply['error'])}"
+        )
+    result = reply.get("result")
+    if not isinstance(result, dict):
+        raise BridgeError(f"{method}: 响应缺少 result")
+    return result
+
+
+def session_snapshot(path: Path | None = None) -> dict[str, Any]:
+    result = request("session.snapshot", path=path)
+    snapshot = result.get("snapshot")
+    if result.get("type") != "session_snapshot" or not isinstance(snapshot, dict):
+        raise BridgeError(
+            f"session.snapshot 返回未知 schema ：{safe_error_text(result)}"
+        )
+    return snapshot
+
+
+def open_subscription(path: Path) -> tuple[socket.socket, bytes]:
+    client = connect_socket(path)
+    request_id = f"ghostty-title:subscribe:{uuid.uuid4().hex}"
+    payload = {
+        "id": request_id,
+        "method": "events.subscribe",
+        "params": {"subscriptions": [{"type": kind} for kind in SUBSCRIPTIONS]},
+    }
+    try:
+        client.sendall(json.dumps(payload, separators=(",", ":")).encode() + b"\n")
+        deadline = time.monotonic() + ACK_TIMEOUT_SECONDS
+        buffer = b""
+        pending: list[bytes] = []
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BridgeError("events.subscribe ACK 超时")
+            client.settimeout(remaining)
+            chunk = client.recv(65536)
+            if not chunk:
+                raise BridgeError("events.subscribe ACK 前 socket 关闭")
+            buffer += chunk
+            if len(buffer) > MAX_JSON_FRAME_BYTES:
+                raise BridgeError("events.subscribe ACK frame 过大")
+            while b"\n" in buffer:
+                line, buffer = buffer.split(b"\n", 1)
+                try:
+                    reply = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    raise BridgeError(
+                        f"events.subscribe 无效 JSON: {safe_error_text(error)}"
+                    ) from error
+                if not isinstance(reply, dict):
+                    continue
+                if reply.get("id") != request_id:
+                    if isinstance(reply.get("event"), str):
+                        pending.append(line + b"\n")
+                    continue
+                if "error" in reply:
+                    raise BridgeError(
+                        f"events.subscribe: {safe_error_text(reply['error'])}"
+                    )
+                result = reply.get("result")
+                if (
+                    not isinstance(result, dict)
+                    or result.get("type") != "subscription_started"
+                ):
+                    raise BridgeError(
+                        f"events.subscribe 返回未知 schema: {safe_error_text(result)}"
+                    )
+                client.setblocking(False)
+                return client, b"".join(pending) + buffer
+    except Exception:
+        client.close()
+        raise
+
+
+class GitNameCache:
+    def __init__(self) -> None:
+        self.entries: dict[str, tuple[Path, int | None, str | None]] = {}
+
+    @staticmethod
+    def _mtime(path: Path) -> int | None:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def get(self, cwd: str) -> str | None:
+        cwd = os.path.realpath(os.path.expanduser(cwd))
+        cached = self.entries.get(cwd)
+        if cached and self._mtime(cached[0]) == cached[1]:
+            return cached[2]
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    cwd,
+                    "rev-parse",
+                    "--show-toplevel",
+                    "--abbrev-ref",
+                    "HEAD",
+                    "--git-path",
+                    "HEAD",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1,
+            )
+            root, branch, head, *_ = result.stdout.splitlines()
+            if result.returncode != 0:
+                raise ValueError
+            head_path = Path(head)
+            if not head_path.is_absolute():
+                head_path = Path(cwd) / head_path
+            name = sanitize_title(f" {Path(root).name or root}  {branch}", 32) or None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            head_path, name = Path(cwd) / ".git" / "HEAD", None
+        self.entries[cwd] = (head_path, self._mtime(head_path), name)
+        return name
+
+    def prune(self, live_cwds: set[str]) -> None:
+        self.entries = {
+            cwd: value for cwd, value in self.entries.items() if cwd in live_cwds
+        }
+
+
+def terminal_thread_title(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    title = value.split(" | ", 1)[0]
+    title = re.sub(r"^\[\*\]\s*", "", title)
+    title = re.sub(r"\s+[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+.*$", "", title)
+    try:
+        uuid.UUID(title)
+    except ValueError:
+        return sanitize_title(title, 32) or None
+    return None
+
+
+def pane_has_agent(pane: dict[str, Any]) -> bool:
+    return any(
+        isinstance(pane.get(key), str) and pane[key].strip()
+        for key in ("agent", "display_agent")
+    )
+
+
+def pane_display_name(
+    pane: dict[str, Any], git_cache: GitNameCache, live_cwds: set[str]
+) -> str:
+    title = sanitize_title(pane.get("title"), 32)
+    if title:
+        return title
+    thread = terminal_thread_title(pane.get("terminal_title_stripped"))
+    if thread:
+        return thread
+    label = sanitize_title(pane.get("label"), 32)
+    if label:
+        return label
+    for key in ("foreground_cwd", "cwd"):
+        cwd = pane.get(key)
+        if isinstance(cwd, str) and cwd:
+            real_cwd = os.path.realpath(os.path.expanduser(cwd))
+            live_cwds.add(real_cwd)
+            return git_cache.get(cwd) or sanitize_title(Path(cwd).name, 32) or "pane"
+    return sanitize_title(pane.get("pane_id"), 32) or "pane"
+
+
+def tab_pane_order(snapshot: dict[str, Any], tab_id: str) -> list[str]:
+    agents = [agent for agent in snapshot.get("agents", []) if isinstance(agent, dict)]
+    fallback = [
+        agent["pane_id"]
+        for agent in agents
+        if agent.get("tab_id") == tab_id and isinstance(agent.get("pane_id"), str)
+    ]
+    layouts = snapshot.get("layouts")
+    if not isinstance(layouts, list):
+        return fallback
+    layout = next(
+        (
+            item
+            for item in layouts
+            if isinstance(item, dict) and item.get("tab_id") == tab_id
+        ),
+        None,
+    )
+    if not layout or not isinstance(layout.get("panes"), list):
+        return fallback
+    items = [item for item in layout["panes"] if isinstance(item, dict)]
+    items.sort(
+        key=lambda item: (
+            item.get("rect", {}).get("y", 0),
+            item.get("rect", {}).get("x", 0),
+        )
+    )
+    ordered = [
+        item["pane_id"] for item in items if isinstance(item.get("pane_id"), str)
+    ]
+    ordered.extend(pane_id for pane_id in fallback if pane_id not in ordered)
+    return ordered
+
+
+def focused_workspace_id(snapshot: dict[str, Any]) -> str | None:
+    workspace_id = snapshot.get("focused_workspace_id")
+    if isinstance(workspace_id, str):
+        return workspace_id
+    for workspace in snapshot.get("workspaces", []):
+        if (
+            isinstance(workspace, dict)
+            and workspace.get("focused")
+            and isinstance(workspace.get("workspace_id"), str)
+        ):
+            return workspace["workspace_id"]
+    focused_tab = snapshot.get("focused_tab_id")
+    for tab in snapshot.get("tabs", []):
+        if (
+            isinstance(tab, dict)
+            and tab.get("tab_id") == focused_tab
+            and isinstance(tab.get("workspace_id"), str)
+        ):
+            return tab["workspace_id"]
+    focused_pane = snapshot.get("focused_pane_id")
+    for item in (*snapshot.get("agents", []), *snapshot.get("panes", [])):
+        if (
+            isinstance(item, dict)
+            and item.get("pane_id") == focused_pane
+            and isinstance(item.get("workspace_id"), str)
+        ):
+            return item["workspace_id"]
+    return None
+
+
+def render_snapshot(
+    snapshot: dict[str, Any], git_cache: GitNameCache | None = None
+) -> str:
+    git_cache = git_cache or GitNameCache()
+    workspace_id = focused_workspace_id(snapshot)
+    if workspace_id is None:
+        return ""
+    agents = [
+        agent
+        for agent in snapshot.get("agents", [])
+        if isinstance(agent, dict) and agent.get("workspace_id") == workspace_id
+    ]
+    tabs = [
+        tab
+        for tab in snapshot.get("tabs", [])
+        if isinstance(tab, dict)
+        and tab.get("workspace_id") == workspace_id
+        and isinstance(tab.get("tab_id"), str)
+    ]
+    tabs.sort(key=lambda tab: (tab.get("number", 0), tab["tab_id"]))
+    tab_ids = [tab["tab_id"] for tab in tabs]
+    labels = {
+        tab["tab_id"]: sanitize_title(tab.get("label"), 32) or tab["tab_id"]
+        for tab in tabs
+    }
+    for agent in agents:
+        tab_id = agent.get("tab_id")
+        if isinstance(tab_id, str) and tab_id not in tab_ids:
+            tab_ids.append(tab_id)
+            labels[tab_id] = tab_id
+    by_id = {
+        agent["pane_id"]: agent
+        for agent in agents
+        if isinstance(agent.get("pane_id"), str)
+    }
+    order = [
+        pane_id for tab_id in tab_ids for pane_id in tab_pane_order(snapshot, tab_id)
+    ]
+    order.extend(pane_id for pane_id in by_id if pane_id not in order)
+    live_cwds: set[str] = set()
+    items: list[str] = []
+    show_tab = len(tab_ids) > 1
+    for pane_id in order:
+        pane = by_id[pane_id]
+        status = pane.get("agent_status")
+        if status not in STATUSES or not pane_has_agent(pane):
+            continue
+        name = pane_display_name(pane, git_cache, live_cwds)
+        tab_id = pane.get("tab_id")
+        if show_tab and isinstance(tab_id, str):
+            name = f"{labels.get(tab_id, tab_id)}/{name}"
+        items.append(f"{STATUSES[status]} {name}")
+    git_cache.prune(live_cwds)
+    return sanitize_title(" | ".join(items))
+
+
+class TitleSink:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    @staticmethod
+    def _delivered(result: dict[str, Any], reason: str) -> bool:
+        actual = result.get("reason")
+        if actual == "no_foreground_client":
+            return False
+        if actual != reason:
+            raise BridgeError(f"title API 返回未知结果：{safe_error_text(result)}")
+        return True
+
+    def set(self, title: str) -> bool:
+        return self._delivered(
+            request(
+                "client.window_title.set", {"title": sanitize_title(title)}, self.path
+            ),
+            "set",
+        )
+
+    def clear(self) -> bool:
+        return self._delivered(
+            request("client.window_title.clear", path=self.path), "cleared"
+        )
+
+
+def make_logger(path: Path | None = None):
+    path = path or state_path("log")
+
+    def log(level: str, message: object) -> None:
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} [{level}] {sanitize_title(str(message), 1000)}\n"
+        try:
+            if path.exists() and path.stat().st_size >= LOG_MAX_BYTES:
+                os.replace(path, Path(str(path) + ".1"))
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, line.encode())
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        if os.environ.get("HERDR_GHOSTTY_TITLE_FOREGROUND"):
+            sys.stderr.write(line)
+
+    return log
+
+
+def acquire_lock(path: Path | None = None):
+    path = path or socket_path()
+    lock_path = state_path("lock", path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    os.fchmod(fd, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        os.close(fd)
+        if error.errno in (errno.EACCES, errno.EAGAIN):
+            return None
+        raise
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n{os.path.realpath(path)}\n".encode())
+    os.fsync(fd)
+    return fd
+
+
+def running_pid(path: Path | None = None) -> int | None:
+    path = path or socket_path()
+    lock_path = state_path("lock", path)
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            os.lseek(fd, 0, os.SEEK_SET)
+            lines = os.read(fd, 4096).decode(errors="replace").splitlines()
+            if (
+                len(lines) >= 2
+                and os.path.realpath(lines[1]) == os.path.realpath(path)
+                and lines[0].isdigit()
+            ):
+                return int(lines[0])
+            return -1
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return None
+    finally:
+        os.close(fd)
+
+
+class Watcher:
+    def __init__(self, path: Path | None = None, log=None) -> None:
+        self.path = path or socket_path()
+        self.log = log or make_logger()
+        self.sink = TitleSink(self.path)
+        self.git_cache = GitNameCache()
+        self.last_title: str | None = None
+        self.stopping = False
+        self.wake_fd: int | None = None
+
+    def stop(self, *_args: object) -> None:
+        self.stopping = True
+
+    def refresh(self, force: bool = False) -> None:
+        title = render_snapshot(session_snapshot(self.path), self.git_cache)
+        if title:
+            if not force and title == self.last_title:
+                return
+            delivered = self.sink.set(title)
+        else:
+            if self.last_title == "":
+                return
+            delivered = self.sink.clear()
+        self.last_title = title if delivered else None
+
+    def clear(self) -> None:
+        try:
+            self.sink.clear()
+        except (BridgeError, OSError) as error:
+            self.log("debug", f"clear failed: {safe_error_text(error)}")
+
+    def run(self) -> None:
+        signal.signal(signal.SIGTERM, self.stop)
+        signal.signal(signal.SIGINT, self.stop)
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        signal.set_wakeup_fd(wake_w)
+        self.wake_fd = wake_r
+        backoff = 0.5
+        down_since: float | None = None
+        self.log("info", f"watcher {os.getpid()} started, socket={self.path}")
+        try:
+            while not self.stopping:
+                sub: socket.socket | None = None
+                connected_at: float | None = None
+                try:
+                    sub, buffered = open_subscription(self.path)
+                    connected_at = time.monotonic()
+                    down_since = None
+                    self.refresh(force=True)
+                    self._pump(sub, buffered)
+                except (BridgeError, OSError, ValueError) as error:
+                    if self.stopping:
+                        break
+                    now = time.monotonic()
+                    if (
+                        connected_at is not None
+                        and now - connected_at >= STABLE_SECONDS
+                    ):
+                        backoff = 0.5
+                    if down_since is None:
+                        down_since = now
+                    elif now - down_since >= ABANDON_AFTER_SECONDS:
+                        self.log("info", "server unreachable for 600s; exiting")
+                        break
+                    self.log(
+                        "warn",
+                        f"connection lost ({safe_error_text(error)}); retrying in {backoff:.1f}s",
+                    )
+                    self.last_title = None
+                    deadline = time.monotonic() + backoff
+                    while not self.stopping and time.monotonic() < deadline:
+                        time.sleep(min(0.25, deadline - time.monotonic()))
+                    backoff = min(10.0, backoff * 2)
+                finally:
+                    if sub is not None:
+                        sub.close()
+        finally:
+            signal.set_wakeup_fd(-1)
+            for fd in (wake_r, wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.clear()
+            self.log("info", "watcher stopped")
+
+    def _pump(self, sub: socket.socket, buffer: bytes = b"") -> None:
+        dirty_first = time.monotonic() if b"\n" in buffer else None
+        dirty_last = dirty_first
+        if b"\n" in buffer:
+            buffer = buffer[buffer.rfind(b"\n") + 1 :]
+        next_reconcile = time.monotonic() + RECONCILE_SECONDS
+        while not self.stopping:
+            now = time.monotonic()
+            deadlines = [next_reconcile]
+            if dirty_first is not None and dirty_last is not None:
+                deadlines.append(
+                    min(dirty_last + QUIET_SECONDS, dirty_first + HARD_DEBOUNCE_SECONDS)
+                )
+            timeout = max(0.0, min(deadlines) - now)
+            watched: list[Any] = [sub]
+            if self.wake_fd is not None:
+                watched.append(self.wake_fd)
+            readable, _, _ = select.select(watched, [], [], timeout)
+            if self.wake_fd in readable:
+                try:
+                    os.read(self.wake_fd, 4096)
+                except (BlockingIOError, OSError):
+                    pass
+                if self.stopping:
+                    return
+            if sub in readable:
+                try:
+                    chunk = sub.recv(65536)
+                except BlockingIOError:
+                    chunk = None
+                if chunk == b"":
+                    raise BridgeError("event stream closed by server")
+                if chunk:
+                    buffer += chunk
+                    if len(buffer) > MAX_JSON_FRAME_BYTES and b"\n" not in buffer:
+                        raise BridgeError("event JSON frame 超过上限")
+                    if b"\n" in buffer:
+                        lines = buffer.split(b"\n")
+                        buffer = lines.pop()
+                        if any(len(line) > MAX_JSON_FRAME_BYTES for line in lines):
+                            raise BridgeError("event JSON frame 超过上限")
+                        try:
+                            events = [json.loads(line) for line in lines if line]
+                        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                            raise BridgeError(
+                                f"event stream 无效 JSON: {safe_error_text(error)}"
+                            ) from error
+                        if any(
+                            isinstance(event, dict)
+                            and isinstance(event.get("event"), str)
+                            for event in events
+                        ):
+                            now = time.monotonic()
+                            dirty_first = (
+                                dirty_first if dirty_first is not None else now
+                            )
+                            dirty_last = now
+            now = time.monotonic()
+            if now >= next_reconcile:
+                dirty_first = dirty_last = None
+                self.refresh(force=True)
+                next_reconcile = time.monotonic() + RECONCILE_SECONDS
+            elif (
+                dirty_first is not None
+                and dirty_last is not None
+                and now
+                >= min(dirty_last + QUIET_SECONDS, dirty_first + HARD_DEBOUNCE_SECONDS)
+            ):
+                dirty_first = dirty_last = None
+                self.refresh()
+
+
+def spawn_detached() -> int:
+    err_path = state_path("err")
+    script = Path(__file__).resolve()
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    errfd = os.open(err_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(errfd, 0o600)
+    try:
+        process = subprocess.Popen(
+            [sys.executable, str(script), "run"],
+            cwd=plugin_root(),
+            env=dict(os.environ),
+            stdin=devnull,
+            stdout=errfd,
+            stderr=errfd,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        os.close(devnull)
+        os.close(errfd)
+    return process.pid
+
+
+def cmd_run(_args: list[str]) -> int:
+    fd = acquire_lock()
+    if fd is None:
+        return 0
+    try:
+        Watcher().run()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    return 0
+
+
+def cmd_start(_args: list[str]) -> int:
+    pid = running_pid()
+    if pid:
+        print(f"already running (pid {pid})")
+        return 0
+    child = spawn_detached()
+    for _ in range(20):
+        time.sleep(0.05)
+        pid = running_pid()
+        if pid:
+            print(f"started (pid {pid})")
+            return 0
+    print(
+        f"spawned pid {child} but watcher did not take the lock; see {state_path('err')}"
+    )
+    return 1
+
+
+def cmd_ensure(args: list[str]) -> int:
+    return 0 if running_pid() else cmd_start(args)
+
+
+def cmd_stop(_args: list[str]) -> int:
+    pid = running_pid()
+    if not pid:
+        print("not running")
+        return 0
+    if pid < 0:
+        print("running but pid is invalid")
+        return 1
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        print("not running")
+        return 0
+    except PermissionError:
+        print(f"cannot signal pid {pid}")
+        return 1
+    for _ in range(40):
+        time.sleep(0.05)
+        if not running_pid():
+            print(f"stopped (pid {pid})")
+            return 0
+    print(f"pid {pid} still running")
+    return 1
+
+
+def cmd_restart(args: list[str]) -> int:
+    result = cmd_stop(args)
+    return result if result else cmd_start(args)
+
+
+def cmd_status(_args: list[str]) -> int:
+    pid = running_pid()
+    print(f"watcher: {'running (pid %s)' % pid if pid else 'stopped'}")
+    print(f"socket: {socket_path()}")
+    print(f"log: {state_path('log')}")
+    return 0
+
+
+def cmd_refresh(_args: list[str]) -> int:
+    watcher = Watcher()
+    watcher.refresh(force=True)
+    print(watcher.last_title or "cleared")
+    return 0
+
+
+COMMANDS = {
+    "run": cmd_run,
+    "start": cmd_start,
+    "ensure": cmd_ensure,
+    "stop": cmd_stop,
+    "restart": cmd_restart,
+    "status": cmd_status,
+    "refresh": cmd_refresh,
+}
+
+
+def main(argv: list[str]) -> int:
+    command = argv[0] if argv else "status"
+    handler = COMMANDS.get(command)
+    if handler is None:
+        sys.stderr.write(
+            f"unknown command {command!r}; expected {'|'.join(COMMANDS)}\n"
+        )
+        return 2
+    try:
+        return handler(argv[1:])
+    except (BridgeError, OSError) as error:
+        sys.stderr.write(f"{safe_error_text(error)}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

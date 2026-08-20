@@ -1,0 +1,46 @@
+id = "ghostty-agent-title"
+name = "Ghostty Agent Title"
+version = "0.1.0"
+min_herdr_version = "0.8.0"
+description = "Shows detailed agent status for the focused Herdr workspace in the Ghostty tab title."
+platforms = ["linux", "macos"]
+
+[[startup]]
+command = ["python3", "bin/herdr-ghostty-agent-title", "start"]
+
+[[events]]
+on = "pane.created"
+command = ["python3", "bin/herdr-ghostty-agent-title", "ensure"]
+
+[[events]]
+on = "tab.created"
+command = ["python3", "bin/herdr-ghostty-agent-title", "ensure"]
+
+[[events]]
+on = "workspace.created"
+command = ["python3", "bin/herdr-ghostty-agent-title", "ensure"]
+
+[[actions]]
+id = "start"
+title = "Ghostty agent title: start watcher"
+command = ["python3", "bin/herdr-ghostty-agent-title", "start"]
+
+[[actions]]
+id = "stop"
+title = "Ghostty agent title: stop watcher"
+command = ["python3", "bin/herdr-ghostty-agent-title", "stop"]
+
+[[actions]]
+id = "restart"
+title = "Ghostty agent title: restart watcher"
+command = ["python3", "bin/herdr-ghostty-agent-title", "restart"]
+
+[[actions]]
+id = "status"
+title = "Ghostty agent title: watcher status"
+command = ["python3", "bin/herdr-ghostty-agent-title", "status"]
+
+[[actions]]
+id = "refresh"
+title = "Ghostty agent title: refresh now"
+command = ["python3", "bin/herdr-ghostty-agent-title", "refresh"]
