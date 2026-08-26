@@ -1,12 +1,12 @@
 id = "ghostty-agent-title"
 name = "Ghostty Agent Title"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.8.0"
-description = "Shows detailed agent status for the focused Herdr workspace in the Ghostty tab title."
+description = "Shows detailed agent titles or compact server-wide status counts in Ghostty."
 platforms = ["linux", "macos"]
 
 [[startup]]
-command = ["python3", "bin/herdr-ghostty-agent-title", "start"]
+command = ["python3", "bin/herdr-ghostty-agent-title", "restart"]
 
 [[events]]
 on = "pane.created"

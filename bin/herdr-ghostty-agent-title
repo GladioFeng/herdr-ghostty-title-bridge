@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 # 代码目的：
-# 将 Herdr 当前 workspace 的逐 agent 运行状态同步到 Ghostty 标题。
+# 将 Herdr agent 运行状态以详细或 compact 模式同步到 Ghostty 标题。
 #
 # 代码逻辑：
 # 1. 每个 Herdr socket 只启动一个 watcher ，订阅低流量事件。
-# 2. 事件突发合并后重读 session.snapshot ，按 layout 生成详细标题。
+# 2. 事件突发合并后，详细模式读取 snapshot，compact 模式只统计 agent.list。
 # 3. 标题变化时写入 foreground client ，并定时重推以覆盖 reattach 。
 #
 # 必需输入：
 # - HERDR_SOCKET_PATH 指向当前 Herdr server 的 Unix socket 。
 #
 # 预期输出：
-# - Ghostty 当前 tab 标题显示当前 workspace 中各 agent 状态与名称。
+# - Ghostty tab 标题显示逐 agent 详情或全 server 状态计数。
 
-"""Single-watcher Herdr plugin for detailed Ghostty agent titles."""
+"""Single-watcher Herdr plugin for detailed or compact Ghostty titles."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ STATUSES = {
     "done": "🔵",
     "idle": "🟢",
 }
-SUBSCRIPTIONS = (
+DETAILED_SUBSCRIPTIONS = (
     "pane.created",
     "pane.updated",
     "pane.closed",
@@ -60,6 +60,18 @@ SUBSCRIPTIONS = (
     "workspace.focused",
     "layout.updated",
 )
+COMPACT_SUBSCRIPTIONS = (
+    "pane.created",
+    "pane.updated",
+    "pane.closed",
+    "pane.exited",
+    "pane.agent_detected",
+    "tab.created",
+    "tab.closed",
+    "workspace.created",
+    "workspace.closed",
+)
+COMPACT_STATUS_ORDER = ("blocked", "done", "working", "idle")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 MAX_JSON_FRAME_BYTES = 1024 * 1024
 MAX_ERROR_TEXT = 512
@@ -98,6 +110,10 @@ def socket_path() -> Path:
     if value:
         return Path(value).expanduser()
     return Path("~/.config/herdr/herdr.sock").expanduser()
+
+
+def compact_enabled() -> bool:
+    return os.environ.get("HERDR_GHOSTTY_TITLE_COMPACT") == "1"
 
 
 def plugin_root() -> Path:
@@ -216,13 +232,23 @@ def session_snapshot(path: Path | None = None) -> dict[str, Any]:
     return snapshot
 
 
-def open_subscription(path: Path) -> tuple[socket.socket, bytes]:
+def agent_list(path: Path | None = None) -> list[dict[str, Any]]:
+    result = request("agent.list", path=path)
+    agents = result.get("agents")
+    if result.get("type") != "agent_list" or not isinstance(agents, list):
+        raise BridgeError(f"agent.list 返回未知 schema ：{safe_error_text(result)}")
+    return [agent for agent in agents if isinstance(agent, dict)]
+
+
+def open_subscription(
+    path: Path, subscriptions: tuple[str, ...] = DETAILED_SUBSCRIPTIONS
+) -> tuple[socket.socket, bytes]:
     client = connect_socket(path)
     request_id = f"ghostty-title:subscribe:{uuid.uuid4().hex}"
     payload = {
         "id": request_id,
         "method": "events.subscribe",
-        "params": {"subscriptions": [{"type": kind} for kind in SUBSCRIPTIONS]},
+        "params": {"subscriptions": [{"type": kind} for kind in subscriptions]},
     }
     try:
         client.sendall(json.dumps(payload, separators=(",", ":")).encode() + b"\n")
@@ -491,6 +517,20 @@ def render_snapshot(
     return sanitize_title(" | ".join(items))
 
 
+def render_compact(agents: list[dict[str, Any]], label: str) -> str:
+    counts = {status: 0 for status in COMPACT_STATUS_ORDER}
+    for agent in agents:
+        status = agent.get("agent_status")
+        if status in counts:
+            counts[status] += 1
+    parts = [
+        f"{STATUSES[status]} {counts[status]}"
+        for status in COMPACT_STATUS_ORDER
+        if counts[status]
+    ]
+    return " ".join(([label] if label else []) + parts)
+
+
 class TitleSink:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -591,7 +631,16 @@ class Watcher:
         self.path = path or socket_path()
         self.log = log or make_logger()
         self.sink = TitleSink(self.path)
-        self.git_cache = GitNameCache()
+        self.compact = compact_enabled()
+        self.subscriptions = (
+            COMPACT_SUBSCRIPTIONS if self.compact else DETAILED_SUBSCRIPTIONS
+        )
+        self.git_cache = None if self.compact else GitNameCache()
+        self.compact_label = (
+            sanitize_title(socket.gethostname().split(".", 1)[0], 32)
+            if self.compact
+            else ""
+        )
         self.last_title: str | None = None
         self.stopping = False
         self.wake_fd: int | None = None
@@ -600,7 +649,10 @@ class Watcher:
         self.stopping = True
 
     def refresh(self, force: bool = False) -> None:
-        title = render_snapshot(session_snapshot(self.path), self.git_cache)
+        if self.compact:
+            title = render_compact(agent_list(self.path), self.compact_label)
+        else:
+            title = render_snapshot(session_snapshot(self.path), self.git_cache)
         if title:
             if not force and title == self.last_title:
                 return
@@ -633,7 +685,7 @@ class Watcher:
                 sub: socket.socket | None = None
                 connected_at: float | None = None
                 try:
-                    sub, buffered = open_subscription(self.path)
+                    sub, buffered = open_subscription(self.path, self.subscriptions)
                     connected_at = time.monotonic()
                     down_since = None
                     self.refresh(force=True)
@@ -675,6 +727,7 @@ class Watcher:
             self.log("info", "watcher stopped")
 
     def _pump(self, sub: socket.socket, buffer: bytes = b"") -> None:
+        quiet_seconds = HARD_DEBOUNCE_SECONDS if self.compact else QUIET_SECONDS
         dirty_first = time.monotonic() if b"\n" in buffer else None
         dirty_last = dirty_first
         if b"\n" in buffer:
@@ -685,7 +738,10 @@ class Watcher:
             deadlines = [next_reconcile]
             if dirty_first is not None and dirty_last is not None:
                 deadlines.append(
-                    min(dirty_last + QUIET_SECONDS, dirty_first + HARD_DEBOUNCE_SECONDS)
+                    min(
+                        dirty_last + quiet_seconds,
+                        dirty_first + HARD_DEBOUNCE_SECONDS,
+                    )
                 )
             timeout = max(0.0, min(deadlines) - now)
             watched: list[Any] = [sub]
@@ -711,21 +767,28 @@ class Watcher:
                     if len(buffer) > MAX_JSON_FRAME_BYTES and b"\n" not in buffer:
                         raise BridgeError("event JSON frame 超过上限")
                     if b"\n" in buffer:
-                        lines = buffer.split(b"\n")
-                        buffer = lines.pop()
-                        if any(len(line) > MAX_JSON_FRAME_BYTES for line in lines):
-                            raise BridgeError("event JSON frame 超过上限")
-                        try:
-                            events = [json.loads(line) for line in lines if line]
-                        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                            raise BridgeError(
-                                f"event stream 无效 JSON: {safe_error_text(error)}"
-                            ) from error
-                        if any(
-                            isinstance(event, dict)
-                            and isinstance(event.get("event"), str)
-                            for event in events
-                        ):
+                        if self.compact:
+                            # compact 只需要变更信号，避免逐条 JSON 解码。
+                            last_newline = buffer.rfind(b"\n")
+                            has_event = bool(buffer[:last_newline])
+                            buffer = buffer[last_newline + 1 :]
+                        else:
+                            lines = buffer.split(b"\n")
+                            buffer = lines.pop()
+                            if any(len(line) > MAX_JSON_FRAME_BYTES for line in lines):
+                                raise BridgeError("event JSON frame 超过上限")
+                            try:
+                                events = [json.loads(line) for line in lines if line]
+                            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                                raise BridgeError(
+                                    f"event stream 无效 JSON: {safe_error_text(error)}"
+                                ) from error
+                            has_event = any(
+                                isinstance(event, dict)
+                                and isinstance(event.get("event"), str)
+                                for event in events
+                            )
+                        if has_event:
                             now = time.monotonic()
                             dirty_first = (
                                 dirty_first if dirty_first is not None else now
@@ -740,7 +803,10 @@ class Watcher:
                 dirty_first is not None
                 and dirty_last is not None
                 and now
-                >= min(dirty_last + QUIET_SECONDS, dirty_first + HARD_DEBOUNCE_SECONDS)
+                >= min(
+                    dirty_last + quiet_seconds,
+                    dirty_first + HARD_DEBOUNCE_SECONDS,
+                )
             ):
                 dirty_first = dirty_last = None
                 self.refresh()
@@ -836,6 +902,7 @@ def cmd_restart(args: list[str]) -> int:
 def cmd_status(_args: list[str]) -> int:
     pid = running_pid()
     print(f"watcher: {'running (pid %s)' % pid if pid else 'stopped'}")
+    print(f"mode: {'compact' if compact_enabled() else 'detailed'}")
     print(f"socket: {socket_path()}")
     print(f"log: {state_path('log')}")
     return 0

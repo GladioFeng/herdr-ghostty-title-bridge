@@ -110,6 +110,23 @@ def snapshot_fixture():
     }
 
 
+def compact_agents_fixture():
+    return [
+        {"workspace_id": "w1", "agent_status": "blocked"},
+        {"workspace_id": "w1", "agent_status": "working"},
+        {"workspace_id": "w2", "agent_status": "working"},
+        {"workspace_id": "w2", "agent_status": "done"},
+        {"workspace_id": "w2", "agent_status": "idle"},
+        {"workspace_id": "w2", "agent_status": "unknown"},
+    ]
+
+
+def make_watcher(compact=False):
+    value = "1" if compact else "0"
+    with mock.patch.dict(os.environ, {"HERDR_GHOSTTY_TITLE_COMPACT": value}):
+        return bridge.Watcher(Path("/tmp/not-used"), log=lambda *_: None)
+
+
 class RecordingSink:
     def __init__(self, delivered=True):
         self.delivered = delivered
@@ -145,6 +162,27 @@ class BridgeTests(unittest.TestCase):
         data["agents"] = []
         data["panes"] = []
         self.assertEqual(bridge.render_snapshot(data), "")
+
+    def test_compact_title_counts_all_workspaces(self):
+        self.assertEqual(
+            bridge.render_compact(compact_agents_fixture(), "host"),
+            "host 🔴 1 🔵 1 🟡 2 🟢 1",
+        )
+        self.assertEqual(bridge.render_compact([], "host"), "host")
+        self.assertEqual(
+            bridge.render_compact([{"agent_status": "unknown"}], "host"),
+            "host",
+        )
+
+    def test_compact_requires_exact_env_value(self):
+        for value, expected in (("1", True), ("0", False), ("true", False)):
+            with (
+                self.subTest(value=value),
+                mock.patch.dict(os.environ, {"HERDR_GHOSTTY_TITLE_COMPACT": value}),
+            ):
+                self.assertIs(bridge.compact_enabled(), expected)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(bridge.compact_enabled())
 
     def test_name_priority_and_spinner_filter(self):
         cache = mock.Mock()
@@ -187,7 +225,7 @@ class BridgeTests(unittest.TestCase):
         self.assertLessEqual(len(bridge.render_snapshot(snapshot_fixture())), 200)
 
     def test_publish_clear_and_no_foreground_retry(self):
-        watcher = bridge.Watcher(Path("/tmp/not-used"), log=lambda *_: None)
+        watcher = make_watcher()
         sink = RecordingSink(delivered=False)
         watcher.sink = sink
         with mock.patch.object(
@@ -203,6 +241,27 @@ class BridgeTests(unittest.TestCase):
         ):
             watcher.refresh()
         self.assertEqual(sink.calls[-1][0], "clear")
+
+    def test_compact_refresh_skips_snapshot_and_git(self):
+        watcher = make_watcher(compact=True)
+        watcher.compact_label = "host"
+        watcher.sink = RecordingSink()
+        with (
+            mock.patch.object(
+                bridge, "agent_list", return_value=compact_agents_fixture()
+            ) as listed,
+            mock.patch.object(bridge, "session_snapshot") as snapshotted,
+            mock.patch.object(bridge.subprocess, "run") as git_run,
+        ):
+            watcher.refresh()
+        listed.assert_called_once_with(Path("/tmp/not-used"))
+        snapshotted.assert_not_called()
+        git_run.assert_not_called()
+        self.assertIsNone(watcher.git_cache)
+        self.assertEqual(
+            watcher.sink.calls,
+            [("set", "host 🔴 1 🔵 1 🟡 2 🟢 1")],
+        )
 
     def test_single_lock_per_socket_and_private_modes(self):
         with (
@@ -224,7 +283,7 @@ class BridgeTests(unittest.TestCase):
                 os.close(fd)
 
     def test_socket_validation_accepts_private_and_rejects_file(self):
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             os.chmod(directory, 0o700)
             path = Path(directory) / "herdr.sock"
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -243,48 +302,62 @@ class BridgeTests(unittest.TestCase):
                 bridge.validate_socket_path(path)
 
     def test_subscription_is_single_and_preserves_buffered_event(self):
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as directory:
-            os.chmod(directory, 0o700)
-            path = Path(directory) / "herdr.sock"
-            ready = threading.Event()
-            seen = []
+        for subscriptions in (
+            bridge.DETAILED_SUBSCRIPTIONS,
+            bridge.COMPACT_SUBSCRIPTIONS,
+        ):
+            with (
+                self.subTest(subscriptions=subscriptions),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                os.chmod(directory, 0o700)
+                path = Path(directory) / "herdr.sock"
+                ready = threading.Event()
+                seen = []
 
-            def serve():
-                server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                server.bind(str(path))
-                os.chmod(path, 0o600)
-                server.listen(1)
-                ready.set()
-                client, _ = server.accept()
-                request = json.loads(client.makefile("rb").readline())
-                seen.append(request)
-                ack = {"id": request["id"], "result": {"type": "subscription_started"}}
-                event = {"event": "pane_updated", "data": {"type": "pane_updated"}}
-                client.sendall(
-                    json.dumps(event).encode()
-                    + b"\n"
-                    + json.dumps(ack).encode()
-                    + b"\n"
-                )
+                def serve():
+                    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    server.bind(str(path))
+                    os.chmod(path, 0o600)
+                    server.listen(1)
+                    ready.set()
+                    client, _ = server.accept()
+                    request = json.loads(client.makefile("rb").readline())
+                    seen.append(request)
+                    ack = {
+                        "id": request["id"],
+                        "result": {"type": "subscription_started"},
+                    }
+                    event = {
+                        "event": "pane_updated",
+                        "data": {"type": "pane_updated"},
+                    }
+                    client.sendall(
+                        json.dumps(event).encode()
+                        + b"\n"
+                        + json.dumps(ack).encode()
+                        + b"\n"
+                    )
+                    client.close()
+                    server.close()
+
+                thread = threading.Thread(target=serve)
+                thread.start()
+                ready.wait(1)
+                client, buffered = bridge.open_subscription(path, subscriptions)
                 client.close()
-                server.close()
-
-            thread = threading.Thread(target=serve)
-            thread.start()
-            ready.wait(1)
-            client, buffered = bridge.open_subscription(path)
-            client.close()
-            thread.join(1)
-            self.assertEqual(seen[0]["method"], "events.subscribe")
-            self.assertEqual(
-                len(seen[0]["params"]["subscriptions"]), len(bridge.SUBSCRIPTIONS)
-            )
-            self.assertIn(b"pane_updated", buffered)
+                thread.join(1)
+                self.assertEqual(seen[0]["method"], "events.subscribe")
+                self.assertEqual(
+                    [item["type"] for item in seen[0]["params"]["subscriptions"]],
+                    list(subscriptions),
+                )
+                self.assertIn(b"pane_updated", buffered)
 
     def test_event_burst_refreshes_once(self):
         reader, writer = socket.socketpair()
         try:
-            watcher = bridge.Watcher(Path("/tmp/not-used"), log=lambda *_: None)
+            watcher = make_watcher()
 
             def refreshed(force=False):
                 watcher.stopping = True
@@ -301,10 +374,30 @@ class BridgeTests(unittest.TestCase):
             reader.close()
             writer.close()
 
+    def test_compact_event_burst_skips_json_decode(self):
+        reader, writer = socket.socketpair()
+        try:
+            watcher = make_watcher(compact=True)
+
+            def refreshed(force=False):
+                watcher.stopping = True
+
+            watcher.refresh = mock.Mock(side_effect=refreshed)
+            payload = b"".join(b'{"event":"pane_updated"}\n' for _ in range(100))
+            writer.sendall(payload)
+            with mock.patch.object(
+                bridge.json, "loads", side_effect=AssertionError("decoded event")
+            ):
+                watcher._pump(reader)
+            watcher.refresh.assert_called_once_with()
+        finally:
+            reader.close()
+            writer.close()
+
     def test_reconcile_force_repushes_without_events(self):
         reader, writer = socket.socketpair()
         try:
-            watcher = bridge.Watcher(Path("/tmp/not-used"), log=lambda *_: None)
+            watcher = make_watcher()
 
             def refreshed(force=False):
                 watcher.stopping = True
@@ -320,8 +413,13 @@ class BridgeTests(unittest.TestCase):
     def test_manifest_has_one_watcher_lifecycle(self):
         text = (ROOT / "herdr-plugin.toml").read_text()
         self.assertIn('id = "ghostty-agent-title"', text)
+        self.assertIn('version = "0.2.0"', text)
         self.assertEqual(text.count("[[startup]]"), 1)
         self.assertEqual(text.count("[[actions]]"), 5)
+        self.assertIn(
+            'command = ["python3", "bin/herdr-ghostty-agent-title", "restart"]',
+            text,
+        )
         self.assertIn(
             'command = ["python3", "bin/herdr-ghostty-agent-title", "ensure"]', text
         )
